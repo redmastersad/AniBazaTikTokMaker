@@ -139,8 +139,10 @@ function refreshPreviews() {
 }
 function bigH() {
   const stage = $('#stage'); if (!stage) return 540;
-  const byW = (stage.clientWidth - 140 - 24 - 40) * 16 / 9;
-  return Math.round(Math.max(300, Math.min(stage.clientHeight - 40, byW, 660)));
+  const col = getComputedStyle(stage).flexDirection === 'column';   // узкое окно: подсказки под превью
+  const byW = (stage.clientWidth - (col ? 40 : 140 + 24 + 40)) * 16 / 9;
+  const byH = stage.clientHeight - (col ? 40 + 12 + ($('.tips', stage) ? $('.tips', stage).offsetHeight : 90) : 40);
+  return Math.round(Math.max(240, Math.min(byH, byW, 900)));
 }
 
 /* drag in the big preview */
@@ -232,7 +234,7 @@ function renderNew() {
       <div class="card" style="padding:16px 18px;flex:none">
         <div class="sec">Что искать</div>
         <div style="display:flex;gap:8px;flex-wrap:wrap" id="cats">${S.categories.map(c => `<span class="chip ${st.categories.includes(c.id) ? 'on' : ''}" data-cat="${c.id}">${esc(c.label)}</span>`).join('')}</div>
-        <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:18px;margin-top:14px">
+        <div class="tcols3">
           <div><div class="kv"><span>Клип от</span><b id="vMin">${st.clip_min} сек</b></div><input type="range" min="10" max="60" step="5" value="${st.clip_min}" data-num="clip_min"></div>
           <div><div class="kv"><span>Клип до</span><b id="vMax">${st.clip_max} сек</b></div><input type="range" min="20" max="180" step="5" value="${st.clip_max}" data-num="clip_max"></div>
           <div><div class="kv"><span>Клипов с серии</span><b id="vCnt">до ${st.max_clips}</b></div><input type="range" min="1" max="12" value="${st.max_clips}" data-num="max_clips"></div>
@@ -319,7 +321,7 @@ function renderStyle() {
     </div>
     <div class="stage" id="stage">
       <div id="bigPv"></div>
-      <div style="display:flex;flex-direction:column;gap:10px;font-size:12px;color:var(--mute);width:140px;flex:none">
+      <div class="tips">
         <div>Перетащи мышкой или двигай стрелками ←↑→↓ (Shift — шаг больше)</div>
         <div><span class="dot" style="background:var(--cyan);box-shadow:none"></span>липнет к центру</div>
         <div><span class="dot" style="background:#ff7a7a;box-shadow:none"></span>тут площадка закрывает видео кнопками</div>
@@ -482,7 +484,7 @@ function renderUp(force) {
   $('#s-up').innerHTML = `
   <div class="head"><div><h1>Публикация</h1><div class="sub">Робот сам заливает клипы в YouTube Shorts по очереди</div></div>
     <div style="display:flex;gap:10px"><button class="btn" data-act="clearup">Убрать опубликованные</button><button class="btn p" data-act="upstart" ${S.prog.uploads.running || !items.some(i => i.status === 'queued') ? 'disabled' : ''}>${S.prog.uploads.running ? 'Заливаю…' : '▲ Запустить очередь'}</button></div></div>
-  <div style="display:grid;grid-template-columns:1fr 400px;gap:18px;flex:1;min-height:0">
+  <div class="split">
     <div class="card scroll">
       <div class="up" style="padding:14px 16px"><span class="sec" style="margin:0">Название и описание</span><span class="sec" style="margin:0">Статус</span><span></span></div>
       ${items.length ? items.slice().reverse().map(it => `<div class="up">
@@ -538,7 +540,7 @@ function renderTT(force) {
   <div class="head"><div><h1>TikTok</h1><div class="sub">${esc(q.note || 'Видео заливаются в TikTok по очереди через официальный API')}</div></div>
     <div style="display:flex;gap:10px"><button class="btn" data-act="ttclear">Убрать готовые</button>
       ${q.running ? '<button class="btn" data-act="ttstop">❚❚ Стоп после текущего</button>' : `<button class="btn p" data-act="ttstart" ${active && a.logged && (ts.mode !== 'post' || ts.privacy) ? '' : 'disabled'}>▲ Запустить очередь</button>`}</div></div>
-  <div style="display:grid;grid-template-columns:1fr 400px;gap:18px;flex:1;min-height:0">
+  <div class="split">
     <div class="card scroll">
       <div class="up" style="padding:14px 16px"><span class="sec" style="margin:0">Подпись</span><span class="sec" style="margin:0">Статус</span><span></span></div>
       ${items.length ? items.map(it => `<div class="up">
@@ -613,7 +615,7 @@ function renderSettings() {
   const st = S.settings, o = (S.system && S.system.ollama) || {}, g = S.system && S.system.gpu;
   $('#s-settings').innerHTML = `
   <div class="head"><div><h1>Настройки</h1><div class="sub">Всё сохраняется само</div></div></div>
-  <div style="display:grid;grid-template-columns:1fr 1fr;gap:18px;align-items:start">
+  <div class="scroll" style="flex:1"><div class="setgrid">
     <div class="card" style="padding:18px 20px"><div class="sec">Файлы</div>
       <div class="row"><span>Папка для клипов</span><button class="btn sm" data-act="outdir" style="max-width:320px;overflow:hidden;text-overflow:ellipsis">📁 ${esc(st.out_dir)}</button></div>
       <div class="row"><span>Своя музыка</span><button class="btn sm" data-act="pickmusic">＋ Добавить трек</button></div>
@@ -628,7 +630,7 @@ function renderSettings() {
       <div class="row"><span>Порог тишины</span><div style="display:flex;gap:10px;align-items:center;width:200px"><input type="range" min="0.8" max="5" step="0.1" value="${st.silence_gap}" data-num="silence_gap"><b id="vGap" class="small" style="width:46px">${st.silence_gap} с</b></div></div>
     </div>
   </div>
-  <div class="hint">Модель для ИИ выбирается в «Новой нарезке». Скачать новую: <code>ollama pull qwen2.5:14b</code> в командной строке.</div>`;
+  <div class="hint" style="margin-top:16px">Модель для ИИ выбирается в «Новой нарезке». Скачать новую: <code>ollama pull qwen2.5:14b</code> в командной строке.</div></div>`;
 }
 
 /* ------------------------------------------------------------------ events */
