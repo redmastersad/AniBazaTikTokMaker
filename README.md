@@ -10,7 +10,10 @@ Provide a long video, and the system will output a collection of vertical 9:16 v
 Subtitle fonts are bundled in `Assets/Fonts` (Montserrat Black, Russo One, Rubik Mono One, Unbounded, all under the SIL Open Font License) and are embedded into the clips by FFmpeg, so nothing has to be installed in Windows. Custom `.ttf`/`.otf` fonts can be added from the app.
 
 ## Features
-* **AniBaza Custom AI Director:** Utilizes a local Ollama model (`llama3.1`, better: `qwen2.5:14b`) to identify the most engaging moments: the episode is read in 3-minute parts by numbered lines (clips always start/end on whole phrases), openings/endings and Whisper junk are skipped, loud emotional sound adds points, the best candidates are ranked against each other, and cuts snap to pauses and scene changes. Every run leaves a report in `_tmp/analysis_*.json`.
+* **AniBaza Custom AI Director:** Utilizes a local Ollama model, by default the team's Qwen 27B (`qwen-uncensored`, Q4_K_M, 17 GB), to identify the most engaging moments: the episode is read in overlapping parts sized to the model's context (a part fills about 65% of it: at 32k usually the whole episode in one call) by numbered lines (clips always start/end on whole phrases), openings/endings and Whisper junk are skipped, loud emotional sound adds points, the best candidates are ranked against each other, the final clips are spread over the episode (not five from one scene), and cuts snap to pauses and scene changes. Every run leaves a report in `_tmp/analysis_*.json` (candidates, scores and the timing of every model call).
+  * The model uses the video card and the RAM together and is slow (about 4 tokens per second on an RTX 5070 12 GB + 32 GB RAM; a 24-minute episode takes roughly 10 minutes of AI time). The Processing screen shows «часть N из M» and the time left. The model is unloaded after each episode so Whisper and FFmpeg get the video memory back.
+  * «Память нейросети (контекст)» in Настройки: 32k (default, about 20 GB of memory), 16k or 8k for weaker PCs. Any other Ollama model can be picked in «Новая нарезка». `qwen-uncensored` is a local model of the team owner; the same size from the Ollama library is `qwen3.5:27b` (`ollama pull qwen3.5:27b`, offered by `install.bat`). If the chosen model is not installed, the best installed one is used (qwen-uncensored → qwen3.5:27b → qwen2.5:14b → any Qwen → llama3.1 → any) and the log says which. Old settings with `llama3.1` switch to `qwen-uncensored` once, and only if it is installed.
+  * If Ollama is not running, has no models at all or there is not enough memory, the job stops with a clear message instead of «no moments found». «Отменить» interrupts a running model request at once.
 * **Full Autonomy:** Operates locally without requiring API keys, subscriptions, or recurring costs.
 * **High-Precision Transcription:** Employs `faster-whisper (large-v3)` on the GPU for accurate speech-to-text conversion.
 * **Smart Jump Cuts:** Automatically cuts out silences > 2.0s without breaking dialogues.
@@ -22,6 +25,7 @@ Subtitle fonts are bundled in `Assets/Fonts` (Montserrat Black, Russo One, Rubik
 ## System Requirements
 - **OS:** Windows 10/11
 - **GPU:** NVIDIA Graphics Card (6 GB VRAM minimum recommended for CUDA). 
+- **For the default Qwen 27B model:** 12 GB VRAM + 32 GB RAM (the model is split between the video card and the RAM). On weaker PCs pick a smaller Ollama model (`llama3.1`, `qwen2.5:14b`) and a smaller context in Настройки.
 - **Dependencies:** **Python 3.9+** and **FFmpeg** must be installed on the system.
 
 ## Installation (Windows)
@@ -60,7 +64,7 @@ Launch `run_tiktok_ai.bat`. The window has six sections:
   - Click a clip to watch it in the built-in player (prev/next with the arrows or `←`/`→`): title, score, category and why the AI picked it. The title is editable right there or with ✎ on the card; it is saved to `clips.json` and used by the upload templates (the title burned into the picture changes only after a re-render).
   - **↻ Перемонтировать** (card or player): change start, end and title of one clip and render it again with the current style. The file and its `clips.json` entry are replaced, the cached transcript is used; if it is missing the speech is recognised again (a notice is shown). Needs the source episode at its old path. It may run while episodes are being processed (heavy stages take turns). If the old file is busy (player, upload), the program retries for a few seconds; if it stays busy, the new clip is saved next to it as `<name>_новый.mp4`, the entry points to it and the old file is left alone.
 - **Публикация** — YouTube Shorts upload queue (Chrome robot) with title/description templates (`{название}`, `{тайтл}`, `{серия}`) and visibility.
-- **Настройки** — Whisper model, silence threshold, custom music/logos/fonts, **Кодек** (Авто / NVENC / x264: auto uses `h264_nvenc` preset p5 when this FFmpeg has it and falls back to `libx264` if it is missing or the NVENC run fails) and **Качество** (CRF for x264 / CQ+1 for NVENC, 16–28, default 20).
+- **Настройки** — Whisper model, AI context size, silence threshold, custom music/logos/fonts, **Кодек** (Авто / NVENC / x264: auto uses `h264_nvenc` preset p5 when this FFmpeg has it and falls back to `libx264` if it is missing or the NVENC run fails) and **Качество** (CRF for x264 / CQ+1 for NVENC, 16–28, default 20).
 
 Tests (no FFmpeg run on media): `python -m pytest tests`.
 

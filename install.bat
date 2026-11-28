@@ -24,14 +24,22 @@ echo 4. Setting up Ollama...
 echo Make sure you have Ollama downloaded and installed from ollama.com!
 
 ollama --version >nul 2>&1
-if %errorlevel% equ 0 (
-    echo Ollama detected! Downloading Llama 3.1 model (this is a 4.7GB download and may take a while)...
-    ollama pull llama3.1
-) else (
-    echo [WARNING] Ollama is not installed or not running. 
-    echo Please install it from ollama.com, open a new command prompt, and run: ollama pull llama3.1
-)
-
+if errorlevel 1 goto no_ollama
+echo Ollama detected!
+echo The AI director works best with Qwen 3.5 27B: a 17 GB download, needs a 12 GB video card and 32 GB of RAM.
+echo On a weaker PC answer N: the small Llama 3.1 (4.7 GB) will be downloaded instead.
+choice /C YN /M "Download qwen3.5:27b now"
+if errorlevel 2 goto small_model
+ollama pull qwen3.5:27b
+goto ollama_done
+:small_model
+ollama pull llama3.1
+goto ollama_done
+:no_ollama
+echo [WARNING] Ollama is not installed or not running.
+echo Please install it from ollama.com, open a new command prompt, and run: ollama pull qwen3.5:27b
+echo (or, on a weaker PC, the small model: ollama pull llama3.1)
+:ollama_done
 echo.
 echo DONE!
 echo You can now launch the program via: run_tiktok_ai.bat

@@ -98,7 +98,7 @@ def job_cache_path(video_path: str) -> str:
 
 def options_signature(opts: dict, ai_model: str = "") -> str:
     """What decides which moments the analysis returns; a change means the cached highlights are stale."""
-    keys = ("categories", "clip_min", "clip_max", "max_clips", "moments", "moments_plus_ai", "subs_file")
+    keys = ("categories", "clip_min", "clip_max", "max_clips", "moments", "moments_plus_ai", "subs_file", "num_ctx")
     raw = json.dumps({k: opts.get(k) for k in keys} | {"ai_model": ai_model}, sort_keys=True, ensure_ascii=False, default=str)
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:12]
 

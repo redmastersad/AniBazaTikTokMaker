@@ -117,8 +117,8 @@ class App(ctk.CTk):
         self.remove_silence_cb.grid(row=0, column=0, padx=10, pady=10, sticky="w")
 
         # AI Model Selection
-        self.ai_model_var = ctk.StringVar(value="llama3.1")
-        self.ai_model_menu = ctk.CTkOptionMenu(self.settings_frame, values=["llama3.1", "qwen2.5:14b", "gemma2:9b", "mistral"], variable=self.ai_model_var)
+        self.ai_model_var = ctk.StringVar(value="qwen-uncensored")
+        self.ai_model_menu = ctk.CTkOptionMenu(self.settings_frame, values=["qwen-uncensored", "llama3.1", "qwen2.5:14b", "gemma2:9b", "mistral"], variable=self.ai_model_var)
         self.ai_model_menu.grid(row=0, column=1, padx=10, pady=10, sticky="e")
 
         # UI Language Switch
@@ -127,7 +127,7 @@ class App(ctk.CTk):
         self.lang_switch.grid(row=1, column=0, columnspan=2, padx=10, pady=(0, 10), sticky="w")
 
         # Status and Run
-        self.status_label = ctk.CTkLabel(self, text="Ready. Using Llama 3.1 8B and Whisper GPU.")
+        self.status_label = ctk.CTkLabel(self, text="Ready. Using Qwen 27B and Whisper GPU.")
         self.status_label.grid(row=6, column=0, padx=20, pady=10)
 
         self.run_btn = ctk.CTkButton(self, text="Generate Video", command=self.start_processing, height=40)
@@ -185,7 +185,7 @@ class App(ctk.CTk):
             self.run_btn.configure(text="Сгенерировать Видео")
             self.watermark_label.configure(text="СОЗДАНО СПЕЦИАЛЬНО ДЛЯ ANIBAZA")
             if "Ready" in self.status_label.cget("text"):
-                self.status_label.configure(text="Готово. Используется Llama 3.1 8B и Whisper GPU.")
+                self.status_label.configure(text="Готово. Используется Qwen 27B и Whisper GPU.")
         else:
             self.title("AniBaza TikTok AI Generator")
             self.title_label.configure(text="AniBaza AI Generator" if not self.logo_img else "")
@@ -197,7 +197,7 @@ class App(ctk.CTk):
             self.run_btn.configure(text="Generate Video")
             self.watermark_label.configure(text="EXCLUSIVELY DEVELOPED FOR ANIBAZA")
             if "Готово" in self.status_label.cget("text"):
-                self.status_label.configure(text="Ready. Using Llama 3.1 8B and Whisper GPU.")
+                self.status_label.configure(text="Ready. Using Qwen 27B and Whisper GPU.")
 
     def browse_file(self):
         title = "Select Video Files" if self.ui_lang_var.get() == "EN" else "Выберите Видеофайлы"
