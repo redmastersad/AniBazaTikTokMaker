@@ -10,7 +10,10 @@ Provide a long video, and the system will output a collection of vertical 9:16 v
 Subtitle fonts are bundled in `Assets/Fonts` (Montserrat Black, Russo One, Rubik Mono One, Unbounded, all under the SIL Open Font License) and are embedded into the clips by FFmpeg, so nothing has to be installed in Windows. Custom `.ttf`/`.otf` fonts can be added from the app.
 
 ## Features
-* **AniBaza Custom AI Director:** Utilizes a local Ollama model (`llama3.1`, better: `qwen2.5:14b`) to identify the most engaging moments: the episode is read in 3-minute parts by numbered lines (clips always start/end on whole phrases), openings/endings and Whisper junk are skipped, loud emotional sound adds points, the best candidates are ranked against each other, and cuts snap to pauses and scene changes. Every run leaves a report in `_tmp/analysis_*.json`.
+* **AniBaza Custom AI Director:** Utilizes a local Ollama model, by default the team's Qwen 27B (`qwen-uncensored`, Q4_K_M, 17 GB), to identify the most engaging moments: the episode is read in overlapping parts sized to the model's context (about 10 minutes at 32k) by numbered lines (clips always start/end on whole phrases), openings/endings and Whisper junk are skipped, loud emotional sound adds points, the best candidates are ranked against each other, the final clips are spread over the episode (not five from one scene), and cuts snap to pauses and scene changes. Every run leaves a report in `_tmp/analysis_*.json` (candidates, scores and the timing of every model call).
+  * The model uses the video card and the RAM together and is slow (about 4 tokens per second on an RTX 5070 12 GB + 32 GB RAM; a 24-minute episode takes roughly 10 minutes of AI time). The Processing screen shows «часть N из M» and the time left. The model is unloaded after each episode so Whisper and FFmpeg get the video memory back.
+  * «Память нейросети (контекст)» in Настройки: 32k (default, about 20 GB of memory), 16k or 8k for weaker PCs. Any other Ollama model (`llama3.1`, `qwen2.5:14b`…) can be picked in «Новая нарезка». Old settings with `llama3.1` switch to `qwen-uncensored` once, and only if it is installed.
+  * If Ollama is not running, the model is not installed or there is not enough memory, the job stops with a clear message instead of «no moments found».
 * **Full Autonomy:** Operates locally without requiring API keys, subscriptions, or recurring costs.
 * **High-Precision Transcription:** Employs `faster-whisper (large-v3)` on the GPU for accurate speech-to-text conversion.
 * **Smart Jump Cuts:** Automatically cuts out silences > 2.0s without breaking dialogues.
@@ -22,6 +25,7 @@ Subtitle fonts are bundled in `Assets/Fonts` (Montserrat Black, Russo One, Rubik
 ## System Requirements
 - **OS:** Windows 10/11
 - **GPU:** NVIDIA Graphics Card (6 GB VRAM minimum recommended for CUDA). 
+- **For the default Qwen 27B model:** 12 GB VRAM + 32 GB RAM (the model is split between the video card and the RAM). On weaker PCs pick a smaller Ollama model (`llama3.1`, `qwen2.5:14b`) and a smaller context in Настройки.
 - **Dependencies:** **Python 3.9+** and **FFmpeg** must be installed on the system.
 
 ## Installation (Windows)
@@ -54,7 +58,7 @@ Launch `run_tiktok_ai.bat`. The window has six sections:
 - **Обработка** — progress of transcription, AI search and montage, the moments found by the AI, pause/cancel and a log.
 - **Готовые клипы** — all generated clips with AI titles and scores; select the best ones to delete or publish.
 - **Публикация** — YouTube Shorts upload queue (Chrome robot) with title/description templates (`{название}`, `{тайтл}`, `{серия}`) and visibility.
-- **Настройки** — Whisper model, silence threshold, custom music/logos/fonts.
+- **Настройки** — Whisper model, AI context size, silence threshold, custom music/logos/fonts.
 
 The previous simple window is still available via `run_old_gui.bat`.
 
