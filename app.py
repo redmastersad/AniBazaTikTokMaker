@@ -123,6 +123,8 @@ DEFAULT_SETTINGS = {
     "review_moments": True,   # pause after the AI analysis so the moments can be checked and edited
     "cut_hardsubs": False,    # episode has subtitles burned into the picture: cut the bottom band
     "hardsub_band": 20,       # % of the frame height
+    "app_music": True,        # background music of the window (Assets/AppMusic), toggled in the sidebar
+    "app_music_volume": 0.3,
     "preset": "АниБаза",
     "style": copy.deepcopy(style_mod.DEFAULT_STYLE),
     "upload": {
@@ -607,6 +609,20 @@ class Api:
     def logo_data(self, name):
         path = style_mod.resolve_logo({"logo": {"visible": True, "file": name}})
         return _data_uri(path, "image/png") if path else None
+
+    def app_music(self):
+        """Background music of the window itself: the first audio file in Assets/AppMusic (not in git)."""
+        folder = os.path.join(APP_DIR, "Assets", "AppMusic")
+        try:
+            files = sorted(f for f in os.listdir(folder) if f.lower().endswith(AUDIO_EXT))
+        except OSError:
+            return None
+        if not files:
+            return None
+        ext = os.path.splitext(files[0])[1].lower()
+        mime = {".mp3": "audio/mpeg", ".m4a": "audio/mp4", ".aac": "audio/aac", ".ogg": "audio/ogg",
+                ".wav": "audio/wav", ".flac": "audio/flac"}.get(ext, "audio/mpeg")
+        return {"name": os.path.splitext(files[0])[0], "uri": _data_uri(os.path.join(folder, files[0]), mime)}
 
     def system(self):
         return self._sys.get()

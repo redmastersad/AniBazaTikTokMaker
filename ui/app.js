@@ -856,10 +856,49 @@ async function poll() {
 }
 async function pollSys() { try { S.system = await api().system(); renderSys(); } catch (e) { } }
 
+// ---- background music of the window (Assets/AppMusic), on/off button in the sidebar
+let appAudio = null;
+function musicBtn() {
+  const b = $('#musicBtn'); if (!b) return;
+  const on = !!S.settings.app_music;
+  b.classList.toggle('on', on);
+  b.title = on ? 'Выключить музыку' : 'Включить музыку';
+  b.setAttribute('aria-pressed', on ? 'true' : 'false');
+  b.querySelector('span').textContent = on ? 'Музыка вкл' : 'Музыка выкл';
+}
+function playAppMusic() {
+  if (!appAudio || !S.settings.app_music) return;
+  appAudio.play().catch(() => {
+    // WebView blocks autoplay until the first click: start on it
+    document.addEventListener('pointerdown', () => { if (S.settings.app_music) appAudio.play().catch(() => { }); }, { once: true });
+  });
+}
+async function initAppMusic() {
+  let m = null;
+  try { m = await api().app_music(); } catch (e) { }
+  const b = $('#musicBtn');
+  if (!m || !m.uri) { if (b) b.hidden = true; return; }
+  appAudio = new Audio(m.uri);
+  appAudio.loop = true;
+  appAudio.volume = Math.max(0, Math.min(1, Number(S.settings.app_music_volume ?? 0.3)));
+  if (b) {
+    b.hidden = false;
+    b.addEventListener('click', e => {
+      e.stopPropagation();
+      S.settings.app_music = !S.settings.app_music;
+      if (S.settings.app_music) playAppMusic(); else appAudio.pause();
+      musicBtn(); save();
+    });
+  }
+  musicBtn();
+  playAppMusic();
+}
+
 async function boot() {
   const d = await api().init();
   Object.assign(S, { settings: d.settings, presets: d.presets, builtin: d.builtin_presets, fonts: d.fonts, logos: d.logos, music: d.music, categories: d.categories, channel: d.channel });
   logoUri(S.settings.style.logo.file).then(u => { if (u) $('#sideLogo').src = u; });
+  initAppMusic();
   await Promise.all([poll(), pollSys()]);
   go('new');
   setInterval(poll, 700); setInterval(pollSys, 4000);

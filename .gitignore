@@ -37,3 +37,6 @@ version.txt
 tiktok_config.json
 tiktok_token.json
 tiktok_queue.json
+
+# Background music of the window (local only, not distributed)
+Assets/AppMusic/
