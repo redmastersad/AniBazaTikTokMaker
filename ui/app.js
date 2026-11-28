@@ -36,8 +36,8 @@ const API_QUIET = new Set(['init', 'progress', 'system', 'update_info', 'font_da
 function ruErr(e) {
   const m = String((e && e.message) || e || '').trim();
   if (/^HTTP \d+/.test(m)) return `программа не ответила (${m})`;
-  if (/Failed to fetch|NetworkError|network/i.test(m)) return 'нет связи с программой';
-  if (/is not a function|undefined/i.test(m)) return 'в программе нет такой функции, перезапусти её';
+  if (/^(TypeError: )?Failed to fetch|^NetworkError/i.test(m)) return 'нет связи с программой';
+  if (e instanceof TypeError || /^(Reference|Type|Syntax)Error/.test(m)) return 'внутренняя ошибка интерфейса (' + m + ')';
   return m || 'неизвестная ошибка';
 }
 let _apiRaw, _apiWrapped;
@@ -87,13 +87,13 @@ function toast(msg) {   // короткое информационное соо�
 function showError(msg, o = {}) {
   const box = $('#errbar'), key = o.key || msg;
   let it = [...box.children].find(x => x.dataset.ek === key);
-  if (it) { it._n = (it._n || 1) + 1; }
+  if (it) { if (it._msg === msg) return; it._n = (it._n || 1) + 1; }
   else {
     it = document.createElement('div'); it.className = 'eitem'; it.dataset.ek = key; it.setAttribute('role', 'alert'); it._n = 1;
     box.prepend(it);
-    while (box.children.length > 3) box.lastElementChild.remove();
+    while (box.children.length > 3) { const old = [...box.children].reverse().find(x => !x._fn && x.dataset.ek !== 'conn') || box.lastElementChild; old.remove(); }
   }
-  it._fn = o.action && o.action.fn;
+  it._fn = o.action && o.action.fn; it._msg = msg;
   it.innerHTML = `<span class="ei2">${ico('alert')}</span><div class="et">${o.title ? `<b>${esc(o.title)}</b>` : ''}<span>${esc(msg)}</span>${it._n > 1 ? `<span class="cnt">×${it._n}</span>` : ''}</div>` +
     (o.action ? `<button class="btn sm" data-eact>${esc(o.action.label)}</button>` : '') + `<button class="btn sm ghost" data-eclose title="Закрыть" aria-label="Закрыть">${ico('x')}</button>`;
 }
@@ -108,7 +108,7 @@ window.addEventListener('unhandledrejection', e => { if (e.reason && e.reason.sh
 function modal(html) {
   return new Promise(resolve => {
     $('#modalBody').innerHTML = html; $('#modal').classList.add('on');
-    const inp = $('#modalBody textarea') || $('#modalBody input'); setTimeout(() => (inp || $('#modalBody .btn.p') || $('#modalBody button') || $('#modalBody')).focus(), 30);
+    const inp = $('#modalBody textarea') || $('#modalBody input'); setTimeout(() => (inp || $('#modalBody [data-m="no"]') || $('#modalBody button') || $('#modalBody')).focus(), 30);
     const prev = document.activeElement;
     const done = v => { const ai = $('#tcAi'); if (ai) editTimecodes._ai = ai.checked; $('#modal').classList.remove('on'); modal._cancel = null; if (prev && prev.focus && document.contains(prev)) prev.focus(); resolve(v); };
     modal._cancel = () => done(null);
@@ -122,6 +122,13 @@ function modal(html) {
     };
   });
 }
+$('#modal').addEventListener('keydown', e => {   // Tab не уходит за пределы окна
+  if (e.key !== 'Tab') return;
+  const f = $$('#modalBody button, #modalBody input, #modalBody textarea, #modalBody select, #modalBody [tabindex="0"]').filter(x => !x.disabled && x.offsetParent);
+  if (!f.length) return;
+  const a = document.activeElement;
+  if (e.shiftKey && a === f[0]) { e.preventDefault(); f[f.length - 1].focus(); } else if (!e.shiftKey && a === f[f.length - 1]) { e.preventDefault(); f[0].focus(); }
+});
 $('#modal').addEventListener('mousedown', e => { if (e.target.id === 'modal' && modal._cancel) modal._cancel(); });   // клик по фону
 document.addEventListener('keydown', e => { if (e.key === 'Escape' && $('#modal').classList.contains('on') && modal._cancel) modal._cancel(); });
 const confirmBox = (title, text, ok = 'Да') => modal(`<b style="font-size:16px">${esc(title)}</b><div class="mute">${esc(text)}</div>
@@ -153,7 +160,7 @@ async function ensureFont(name) {
 }
 async function logoUri(name) {
   const key = name || '';
-  if (!(key in S.logoUri)) { S.logoUri[key] = null; S.logoUri[key] = await api().logo_data(key); refreshPreviews(); }
+  if (!(key in S.logoUri)) { S.logoUri[key] = null; try { S.logoUri[key] = await api().logo_data(key); } catch (e) { S.logoUri[key] = ''; } refreshPreviews(); }
   return S.logoUri[key];
 }
 const ratio = name => (S.fonts.find(f => f.name === name) || {}).em_ratio || 0.82;
@@ -257,6 +264,7 @@ document.addEventListener('keydown', e => {
 
 /* ------------------------------------------------------------------ navigation */
 function go(screen) {
+  if (S.screen === 'run' && screen !== 'run') renderRun._shown = false;
   S.screen = screen;
   $$('.nav').forEach(n => { n.classList.toggle('on', n.dataset.s === screen); if (n.dataset.s === screen) n.setAttribute('aria-current', 'page'); else n.removeAttribute('aria-current'); });
   $$('.main').forEach(m => m.classList.toggle('on', m.id === 's-' + screen));
@@ -484,6 +492,7 @@ function overallProgress(jobs) {
 }
 function renderRun() {
   const box = $('#s-run'); if (S.screen !== 'run') return;
+  if (!renderRun._shown) { renderRun._shown = true; if (syncLog._stick !== false) requestAnimationFrame(scrollLog); }
   if (!box._built) {
     box._built = true;
     box.innerHTML = `<div class="head" id="rHead"></div>
@@ -557,7 +566,7 @@ function syncLog() {
   const l = $('#log'), body = $('#logBody'); if (!l || !body) return;
   const last = syncLog._seq || 0, fresh = S.log.filter(x => x.seq > last);
   if (!fresh.length) return;
-  const atBottom = !syncLog._init || l.scrollHeight - l.scrollTop - l.clientHeight < 28;
+  const atBottom = !syncLog._init || syncLog._stick !== false || l.scrollHeight - l.scrollTop - l.clientHeight < 28;
   const frag = document.createDocumentFragment();
   for (const x of fresh) {
     const c = /error|ошибк|failed|traceback/i.test(x.text) ? 'err' : /found highlight|найден/i.test(x.text) ? 'ai' : /saved|complete|done|готов/i.test(x.text) ? 'ok' : '';
@@ -568,6 +577,7 @@ function syncLog() {
   syncLog._seq = fresh[fresh.length - 1].seq; syncLog._init = true;
   if (atBottom) l.scrollTop = l.scrollHeight;
 }
+document.addEventListener('scroll', e => { if (e.target && e.target.id === 'log') { const l = e.target; syncLog._stick = l.scrollHeight - l.scrollTop - l.clientHeight < 28; } }, true);
 function scrollLog() { const l = $('#log'); if (l) l.scrollTop = l.scrollHeight; }
 
 /* ------------------------------------------------------------------ CLIPS */
@@ -970,11 +980,11 @@ document.addEventListener('keydown', e => {
   const el = e.target;
   if ((e.key !== 'Enter' && e.key !== ' ') || e.target !== document.activeElement || !el.getAttribute || !['button', 'switch', 'checkbox'].includes(el.getAttribute('role')) || A11Y_NATIVE.test(el.tagName)) return;
   e.preventDefault();
-  const at = [...el.attributes].find(a => a.name.startsWith('data-')), box = el.closest('main,#modalBody');
+  const at = [...el.attributes].filter(a => a.name.startsWith('data-')), box = el.closest('main,#modalBody');
   el.click();
-  if (at && box) setTimeout(() => {   // после перерисовки вернуть фокус на «тот же» элемент
+  if (at.length && box) setTimeout(() => {   // после перерисовки вернуть фокус на «тот же» элемент
     if (document.activeElement && document.activeElement !== document.body) return;
-    const again = [...box.querySelectorAll(`[${at.name}]`)].find(x => x.getAttribute(at.name) === at.value) || null;
+    const again = [...box.querySelectorAll(`[${at[0].name}]`)].find(x => at.every(a => x.getAttribute(a.name) === a.value)) || null;
     const target = again && again.isConnected ? again : null; if (target) target.focus();
   }, 120);
 });
@@ -989,7 +999,7 @@ async function poll() {
       if (++pollFails >= 3) showError('Потеряна связь с программой. Пробую переподключиться…', { key: 'conn', title: 'Нет связи' });
       return;
     }
-    pollFails = 0; hideError('conn');
+    pollFails = 0; hideError('conn'); hideError('render');
     S.prog = p;
     if (p.log.length) { S.log.push(...p.log); S.log = S.log.slice(-300); S.logSeq = p.log[p.log.length - 1].seq; }
     const doneClips = p.jobs.reduce((a, j) => a + (j.clips || 0), 0);
@@ -1017,6 +1027,7 @@ function reportJobErrors(p) {
     ...(p.uploads.items || []).filter(i => i.status === 'error').map(i => ['u' + i.id, `Не удалось залить на YouTube «${i.title}»: ${i.detail || 'неизвестная ошибка'}`]),
     ...((p.tiktok || {}).items || []).filter(i => i.status === 'error').map(i => ['t' + i.id, `Не удалось залить в TikTok «${i.file}»: ${i.detail || 'неизвестная ошибка'}`]),
   ];
+  const now = new Set(found.map(f => f[0])); for (const k of [...errSeen]) if (!now.has(k)) errSeen.delete(k);   // ошибка ушла (повтор) — можно показать снова
   for (const [k, m] of found) if (!errSeen.has(k)) { errSeen.add(k); if (errSeeded) showError(m, { key: k }); }
   errSeeded = true;
 }
@@ -1030,7 +1041,7 @@ async function boot() {
   }
   hideError('boot');
   Object.assign(S, { settings: d.settings, presets: d.presets, builtin: d.builtin_presets, fonts: d.fonts, logos: d.logos, music: d.music, categories: d.categories, channel: d.channel });
-  logoUri(S.settings.style.logo.file).then(u => { if (u) $('#sideLogo').src = u; });
+  logoUri(S.settings.style.logo.file).then(u => { if (u) $('#sideLogo').src = u; }).catch(() => { });
   await Promise.all([poll(), pollSys()]);
   go('new');
   setInterval(poll, 700); setInterval(pollSys, 4000);
