@@ -1,0 +1,8 @@
+# Лёгкие зависимости для тестов и CI (без faster-whisper, mediapipe, opencv, playwright)
+pytest
+httpx==0.28.1
+pydantic==2.13.5
+python-dotenv==1.2.3
+fonttools==4.65.0
+ffmpeg-python==0.2.0
+requests==2.34.2
