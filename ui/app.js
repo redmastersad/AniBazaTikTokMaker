@@ -257,7 +257,7 @@ document.addEventListener('keydown', e => {
 /* ------------------------------------------------------------------ navigation */
 function go(screen) {
   S.screen = screen;
-  $$('.nav').forEach(n => n.classList.toggle('on', n.dataset.s === screen));
+  $$('.nav').forEach(n => { n.classList.toggle('on', n.dataset.s === screen); if (n.dataset.s === screen) n.setAttribute('aria-current', 'page'); else n.removeAttribute('aria-current'); });
   $$('.main').forEach(m => m.classList.toggle('on', m.id === 's-' + screen));
   ({ new: renderNew, style: renderStyle, run: renderRun, clips: loadClips, up: renderUp, tt: renderTT, settings: renderSettings })[screen]();
 }
@@ -886,6 +886,42 @@ window.addEventListener('resize', () => { if (S.screen === 'style') refreshPrevi
 // let Python receive dropped files anywhere in the window
 document.addEventListener('dragover', e => e.preventDefault());
 document.addEventListener('drop', e => { e.preventDefault(); setTimeout(poll, 400); setTimeout(poll, 1500); });
+
+/* ------------------------------------------------------------------ a11y
+   Элементы-«кнопки» из div/span/i получают role, tabindex и aria-* автоматически после любой перерисовки,
+   Enter/Пробел их нажимает, а фокус после перерисовки возвращается на тот же элемент. */
+const A11Y_CLICK = ['act', 'cat', 'subs', 'nosubs', 'tc', 'rm', 'tg', 'stytg', 'vis', 'vis2', 'layer-pick', 'font', 'logo', 'pos', 'styseg', 'safe', 'ck', 'clip', 'cf', 'link', 'preset', 'delpreset',
+  'ttmode', 'ttpriv', 'ttvar', 'var', 'retry', 'uprm', 'ttretry', 'ttrm', 'sf', 'sf-close'].map(k => `[data-${k}]`).join(',');
+const A11Y_PRESSED = '.chip[data-cat],.seg span,.lay,.font,.filters span,.pos9 i,.clip';
+const A11Y_NATIVE = /^(BUTTON|INPUT|SELECT|TEXTAREA|A)$/;
+function enhanceA11y() {
+  for (const el of $$(A11Y_CLICK)) {
+    if (A11Y_NATIVE.test(el.tagName)) continue;
+    const sw = el.classList.contains('tg'), cb = el.classList.contains('ck');
+    if (!el.hasAttribute('role')) el.setAttribute('role', sw ? 'switch' : cb ? 'checkbox' : 'button');
+    if (!el.hasAttribute('tabindex')) el.tabIndex = 0;
+    if (sw || cb) el.setAttribute('aria-checked', el.classList.contains('on'));
+    else if (el.matches(A11Y_PRESSED)) el.setAttribute('aria-pressed', el.classList.contains('on'));
+    if (!el.hasAttribute('aria-label') && !el.textContent.trim() && el.title) el.setAttribute('aria-label', el.title);
+    if (el.matches('.x') && !el.hasAttribute('aria-label')) el.setAttribute('aria-label', el.title || 'Убрать');
+  }
+  for (const el of $$('.tg:not([role])')) { el.setAttribute('role', 'switch'); el.tabIndex = 0; el.setAttribute('aria-checked', el.classList.contains('on')); }
+}
+let a11yQ = 0;
+new MutationObserver(() => { if (!a11yQ) a11yQ = requestAnimationFrame(() => { a11yQ = 0; enhanceA11y(); }); })
+  .observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['class'] });
+document.addEventListener('keydown', e => {
+  const el = e.target;
+  if ((e.key !== 'Enter' && e.key !== ' ') || e.target !== document.activeElement || !el.getAttribute || !['button', 'switch', 'checkbox'].includes(el.getAttribute('role')) || A11Y_NATIVE.test(el.tagName)) return;
+  e.preventDefault();
+  const at = [...el.attributes].find(a => a.name.startsWith('data-')), box = el.closest('main,#modalBody');
+  el.click();
+  if (at && box) setTimeout(() => {   // после перерисовки вернуть фокус на «тот же» элемент
+    if (document.activeElement && document.activeElement !== document.body) return;
+    const again = [...box.querySelectorAll(`[${at.name}]`)].find(x => x.getAttribute(at.name) === at.value) || (box.id ? document.getElementById(box.id) : null);
+    const target = again && again.isConnected ? again : null; if (target) target.focus();
+  }, 120);
+});
 
 /* ------------------------------------------------------------------ polling */
 let lastJobsSig = '', lastUpSig = '', lastTTSig = '', lastTTStat = '';
