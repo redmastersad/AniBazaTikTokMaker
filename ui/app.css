@@ -194,3 +194,16 @@ input[type=color]::-webkit-color-swatch{border:1px solid #444;border-radius:7px}
 .toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%) translateY(20px);background:#22222e;border:1px solid #3a3a4d;padding:10px 16px;border-radius:12px;opacity:0;transition:.25s;z-index:60;pointer-events:none}
 .toast.on{opacity:1;transform:translateX(-50%)}
 .hint{font-size:12px;color:var(--mute)}
+
+/* live preview of subtitle animations and the hook pop-in */
+.pv .aw{display:inline-block}
+.pv .aw.a-pop{animation:pvpop 1.4s ease-out infinite}
+.pv .aw.a-bounce{animation:pvbounce 1.4s ease-out infinite}
+.pv .aw.a-box{padding:0 .18em;border-radius:.2em;-webkit-text-stroke:0;animation:pvpop 1.4s ease-out infinite}
+.pv .el.an-slide{animation:pvslide 1.4s ease-out infinite}
+.pv .el.hk{animation:pvhook 3s ease-out infinite}
+@keyframes pvpop{0%{transform:scale(.88)}15%,100%{transform:scale(1)}}
+@keyframes pvbounce{0%{transform:scale(.7)}18%{transform:scale(1.22)}34%,100%{transform:scale(1)}}
+@keyframes pvslide{0%{opacity:0;transform:translate(-50%,calc(-50% + 14px))}14%,100%{opacity:1;transform:translate(-50%,-50%)}}
+@keyframes pvhook{0%{opacity:0;transform:translate(-50%,-50%) scale(.55)}6%{opacity:1;transform:translate(-50%,-50%) scale(1.12)}10%,78%{opacity:1;transform:translate(-50%,-50%) scale(1)}90%,100%{opacity:0;transform:translate(-50%,-50%) scale(1)}}
+@media (prefers-reduced-motion:reduce){.pv .aw,.pv .el.an-slide,.pv .el.hk{animation:none}}

@@ -110,6 +110,10 @@ DEFAULT_SETTINGS = {
     "music_volume": -16.0,
     "mirror": True,
     "filters": True,
+    "smart_crop": True,       # follow anime faces instead of a centre crop
+    "duck_music": True,       # duck the music under the dub voice
+    "codec": "auto",          # auto | nvenc | x264
+    "quality": 20,            # CRF/CQ 16..28
     "cut_hardsubs": False,    # episode has subtitles burned into the picture: cut the bottom band
     "hardsub_band": 20,       # % of the frame height
     "preset": "АниБаза",

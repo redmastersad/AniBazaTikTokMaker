@@ -27,6 +27,10 @@ DEFAULT_OPTIONS = {
     "music_volume": -16.0,
     "mirror": True,
     "filters": True,
+    "smart_crop": True,       # follow anime faces with the 9:16 window instead of a centre crop
+    "duck_music": True,       # music sidechain-ducked under the dub voice (+ fade in/out)
+    "codec": "auto",          # auto | nvenc | x264
+    "quality": 20,            # CRF (x264) / CQ (NVENC), 16..28
     "cut_hardsubs": False,
     "hardsub_band": 20,
     "subs_file": None,        # ready .ass/.srt: used instead of Whisper
@@ -184,7 +188,8 @@ def process_video(video_path: str, output_dir: str, logo_path: str = None, music
         ass_path = os.path.join(tmp_dir, f"subs_{os.getpid()}_{i}.ass")
         subclips = get_subclips(words_data, h['start'], h['end'], max_silence=float(opts["silence_gap"]),
                                 remove_silence=remove_silence)
-        generate_ass_subtitles(words_data, ass_path, subclips, style=st, title=h.get('overlay', h['title']))
+        generate_ass_subtitles(words_data, ass_path, subclips, style=st, title=h.get('overlay', h['title']),
+                               hook=h.get("hook") or h["title"])
 
         def _clip_progress(p, i=i):
             emit("clip_progress", {"index": i, "progress": p})
@@ -195,6 +200,8 @@ def process_video(video_path: str, output_dir: str, logo_path: str = None, music
             format_video(video_path, part_path, subclips, logo_path=logo_path, music_path=music_path,
                          ass_path=ass_path, logo_box=st["logo"], music_volume_db=float(opts["music_volume"]),
                          mirror=bool(opts["mirror"]), filters=bool(opts["filters"]),
+                         smart_crop=bool(opts["smart_crop"]), duck_music=bool(opts["duck_music"]),
+                         codec=str(opts["codec"]), quality=int(opts["quality"]),
                          crop_bottom=float(opts["hardsub_band"]) / 100 if opts.get("cut_hardsubs") else 0.0, cancel=cancel,
                          on_progress=_clip_progress)
             os.replace(part_path, final_output_path)
