@@ -88,8 +88,11 @@ import style as style_mod  # noqa: E402
 import tiktok_api  # noqa: E402
 import tiktok_queue  # noqa: E402
 from analyzer import CATEGORIES, DEFAULT_CATEGORIES  # noqa: E402
+import review  # noqa: E402
+from main import rerender_clip as render_one_clip  # noqa: E402
 from main import (DEFAULT_OPTIONS, parse_episode_name, process_video,  # noqa: E402
-                  read_clips_index, write_clips_index)
+                  read_clips_index, update_clips_index)
+from media_server import MediaServer  # noqa: E402
 from video_editor import Cancelled, grab_frame, probe_duration  # noqa: E402
 from manual import SUBS_EXT, find_subtitles_for, parse_timecodes, subtitles_to_words  # noqa: E402
 
@@ -110,6 +113,7 @@ DEFAULT_SETTINGS = {
     "music_volume": -16.0,
     "mirror": True,
     "filters": True,
+    "review_moments": True,   # pause after the AI analysis so the moments can be checked and edited
     "cut_hardsubs": False,    # episode has subtitles burned into the picture: cut the bottom band
     "hardsub_band": 20,       # % of the frame height
     "preset": "АниБаза",
@@ -226,11 +230,12 @@ class Jobs:
         self.pause = threading.Event()
         self.running = False
         self.current = None
+        self.gates = {}  # job id -> review.ReviewGate while the job waits for the user's moment check
 
     def add(self, paths):
         added = []
         with self.lock:
-            known = {j["path"] for j in self.items if j["status"] in ("queued", "running")}
+            known = {j["path"] for j in self.items if j["status"] in ("queued", "running", "review")}
             subs = [p for p in paths if p and os.path.isfile(p) and p.lower().endswith(SUBS_EXT)]
             paths = [p for p in paths if p not in subs]
             for p in paths:
@@ -283,11 +288,11 @@ class Jobs:
 
     def remove(self, job_id):
         with self.lock:
-            self.items = [j for j in self.items if not (j["id"] == job_id and j["status"] != "running")]
+            self.items = [j for j in self.items if not (j["id"] == job_id and j["status"] not in ("running", "review"))]
 
     def clear_finished(self):
         with self.lock:
-            self.items = [j for j in self.items if j["status"] in ("queued", "running")]
+            self.items = [j for j in self.items if j["status"] in ("queued", "running", "review")]
 
     def start(self):
         with self.lock:
@@ -358,11 +363,13 @@ class Jobs:
         options["subs_file"] = job.get("subs_file") if job.get("subs_file") and os.path.isfile(job["subs_file"]) else None
         options["moments"] = job.get("manual") or None
         options["moments_plus_ai"] = bool(job.get("manual_plus_ai", True))
+        options["review_moments"] = bool(s.get("review_moments", True))
         try:
             process_video(job["path"], s["out_dir"], music_path=music_path, remove_silence=bool(s["remove_silence"]),
                           ai_model=s["ollama_model"], style=s["style"], options=options, on_event=on_event,
-                          cancel=self.cancel, pause=self.pause)
-            job["status"] = "done" if job["clips"] else "empty"
+                          cancel=self.cancel, pause=self.pause,
+                          on_review=review.make_review_handler(job, self.gates, self.cancel))
+            job["status"] = "skipped" if job.get("skipped") else "done" if job["clips"] else "empty"
             job["percent"] = 1.0
         except Cancelled:
             job["status"] = "cancelled"
@@ -502,6 +509,10 @@ class Api:
         self._window = None
         self._thumb_cache = {}
         self._thumb_lock = threading.Lock()
+        self._media = MediaServer(lambda: self._settings["out_dir"])
+        self._frame_sem = threading.Semaphore(2)
+        self._rr = {"status": "idle"}  # state of the single running «Перемонтировать»
+        self._rr_lock = threading.Lock()
 
     # --- boot
     def init(self):
@@ -729,6 +740,7 @@ class Api:
         snap["log"] = LOG.since(int(log_since or 0))
         snap["uploads"] = self._uploads.snapshot()
         snap["tiktok"] = self._tiktok.snapshot()
+        snap["rerender"] = dict(self._rr)
         return snap
 
     # --- clips
@@ -768,6 +780,7 @@ class Api:
             c["thumb"] = self._thumb(out_dir, c["file"])
             c["upload"] = uploaded.get(c["file"])
             c["tiktok"] = on_tt.get(os.path.join(out_dir, c["file"]))
+            c["url"] = self._media.url_for(c["file"])
         return {"out_dir": out_dir, "items": items}
 
     def open_clip(self, fn):
@@ -786,9 +799,113 @@ class Api:
                     os.remove(p)
                 except OSError:
                     pass
-        index = [c for c in read_clips_index(out_dir) if c["file"] not in files]
-        write_clips_index(out_dir, index)
+        update_clips_index(out_dir, lambda items: [c for c in items if c["file"] not in files])
         return True
+
+    def set_clip_title(self, fn, title):
+        """Edits the clip title in clips.json (used by the upload templates). The picture keeps its old
+        on-screen title until the clip is re-rendered."""
+        out_dir = self._settings["out_dir"]
+        fn, title = os.path.basename(fn or ""), (title or "").strip()[:100]
+        if not title:
+            return {"error": "Название не может быть пустым"}
+        path = os.path.join(out_dir, fn)
+        if not os.path.isfile(path):
+            return {"error": "Клип не найден"}
+
+        def _set(items):
+            for c in items:
+                if c.get("file") == fn:
+                    c["title"] = title
+                    return items
+            # a clip from the old version has no entry yet
+            return items + [{"file": fn, "title": title, "score": 0, "category": "", "source": "", "show": "",
+                             "episode": "", "duration": probe_duration(path), "created": os.path.getmtime(path)}]
+        update_clips_index(out_dir, _set)
+        return {"title": title}
+
+    def rerender_clip(self, fn, start, end, title):
+        """Re-renders one clip (new bounds/title, current style) in the background; progress()["rerender"] shows how it goes."""
+        if self._jobs.running:
+            return {"error": "Идёт нарезка серий. Дождись конца и повтори"}
+        out_dir = self._settings["out_dir"]
+        fn = os.path.basename(fn or "")
+        entry = next((c for c in read_clips_index(out_dir) if c.get("file") == fn), None)
+        if not entry:
+            return {"error": "Для этого клипа нет данных о моменте (он сделан старой версией)"}
+        try:
+            start, end = review.parse_ts(start), review.parse_ts(end)
+        except ValueError as e:
+            return {"error": str(e)}
+        if end - start < review.MIN_CLIP:
+            return {"error": "Конец должен быть позже начала"}
+        s = self._settings
+        music_path = None
+        if s.get("music"):
+            p = s["music"] if os.path.isabs(s["music"]) else os.path.join(MUSIC_DIR, s["music"])
+            music_path = p if os.path.exists(p) else None
+        options = {k: s.get(k, v) for k, v in DEFAULT_OPTIONS.items()}
+        with self._rr_lock:
+            if self._rr.get("status") == "running":
+                return {"error": "Уже идёт перемонтаж другого клипа"}
+            self._rr = {"status": "running", "file": fn, "title": title or entry.get("title", ""), "progress": 0.0,
+                        "notice": "", "error": ""}
+
+        def work():
+            try:
+                render_one_clip(entry, out_dir, start, end, title, style=s["style"], options=options, music_path=music_path,
+                                remove_silence=bool(s["remove_silence"]),
+                                on_progress=lambda p: self._rr.update(progress=p),
+                                notice=lambda m: (print(m), self._rr.update(notice=m)))
+                self._rr.update(status="done", progress=1.0)
+            except Exception as e:
+                traceback.print_exc()
+                self._rr.update(status="error", error=str(e)[:300] or "Не получилось")
+        threading.Thread(target=work, daemon=True).start()
+        return {"ok": True}
+
+    # --- review of the AI moments before montage
+    def review_text(self, job_id, start, end):
+        gate = self._jobs.gates.get(job_id)
+        try:
+            return review.text_for_range(gate.words, review.parse_ts(start), review.parse_ts(end)) if gate else ""
+        except ValueError:
+            return ""
+
+    def review_frame(self, job_id, t):
+        """A small JPEG (data URI) of the source episode at second `t`: one cheap ffmpeg frame grab."""
+        job = next((j for j in self._jobs.items if j["id"] == job_id), None)
+        if not job or job["status"] != "review":
+            return None
+        try:
+            t = max(0.0, float(t))
+        except (TypeError, ValueError):
+            return None
+        if job.get("duration"):
+            t = min(t, max(0.0, job["duration"] - 0.2))
+        d = os.path.join(review.TMP_DIR, "frames")
+        os.makedirs(d, exist_ok=True)
+        jpg = os.path.join(d, f"{review.source_key(job['path'])}_{int(t * 10)}.jpg")
+        with self._frame_sem:
+            if not os.path.exists(jpg):
+                grab_frame(job["path"], jpg, at=t, height=200)
+        return _data_uri(jpg, "image/jpeg") if os.path.exists(jpg) else None
+
+    def review_submit(self, job_id, moments):
+        gate = self._jobs.gates.get(job_id)
+        if not gate:
+            return {"error": "Серия уже не ждёт проверки"}
+        try:
+            gate.submit(moments or [])
+        except ValueError as e:
+            return {"error": str(e)}
+        return {"ok": True}
+
+    def review_skip(self, job_id):
+        gate = self._jobs.gates.get(job_id)
+        if gate:
+            gate.skip()
+        return bool(gate)
 
     # --- uploads
     def yt_login(self):
