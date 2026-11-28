@@ -262,7 +262,7 @@ def test_main_passes_hook_or_title():
     assert ({"title": "t", "hook": "Хук"}.get("hook") or "t") == "Хук"
     with open(os.path.join(os.path.dirname(os.path.dirname(__file__)), "main.py"), encoding="utf-8") as f:
         src = f.read()
-    assert 'hook=h.get("hook") or h["title"]' in src
+    assert 'hook=h.get("hook") or ("" if h.get("overlay") == "" else h["title"])' in src
 
 
 @pytest.mark.parametrize("anim,marker", [

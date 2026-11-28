@@ -311,6 +311,7 @@ def api(tmp_path):
     a._settings = {"out_dir": str(tmp_path / "clips"), "remove_silence": True, "style": {}}
     a._jobs = mock.Mock(running=False, gates={})
     a._rr = {"status": "idle"}
+    a._rr_cancel = threading.Event()
     a._rr_lock = threading.Lock()
     os.makedirs(a._settings["out_dir"])
     return a

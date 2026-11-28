@@ -90,7 +90,14 @@ def write_clips_index(output_dir: str, items: list):
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(items, f, ensure_ascii=False, indent=1)
-    os.replace(tmp, path)
+    for n in range(5):  # clips.json may be held for a moment by an antivirus / indexer (Windows)
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            if n == 4:
+                raise
+            time.sleep(0.2)
 
 
 HEAVY_LOCK = threading.Lock()  # one GPU/CPU-heavy stage at a time: Whisper, the AI model, ffmpeg (jobs and re-renders)
@@ -158,7 +165,7 @@ def render_clip(video_path: str, final_output_path: str, words_data: list, h: di
     subclips = get_subclips(words_data, h['start'], h['end'], max_silence=float(opts["silence_gap"]),
                             remove_silence=remove_silence)
     generate_ass_subtitles(words_data, ass_path, subclips, style=st, title=h.get('overlay', h['title']),
-                           hook=h.get("hook") or h["title"])
+                           hook=h.get("hook") or ("" if h.get("overlay") == "" else h["title"]))  # an empty overlay (own moment) burns nothing in
     part_path = final_output_path + ".part"
     try:
         format_video(video_path, part_path, subclips, logo_path=logo_path, music_path=music_path,
@@ -251,6 +258,8 @@ def rerender_clip(entry: dict, output_dir: str, start: float, end: float, title:
                 _, words_data = transcribe_video(video_path, model_size=opts["whisper_model"], cancel=cancel)
             review.save_transcript(video_path, words_data, opts["whisper_model"])
         words_data = clean_words(words_data)
+    if words_data is None:  # own timecodes without subtitles: no transcript at all, render without subtitles
+        words_data = []
     tmp_dir = os.path.join(APP_DIR, "_tmp")
     os.makedirs(tmp_dir, exist_ok=True)
     h = {"start": float(start), "end": float(end), "title": title, "overlay": title,
@@ -414,8 +423,8 @@ def process_video(video_path: str, output_dir: str, logo_path: str = None, music
             emit("clip_progress", {"index": i, "progress": p})
             emit("step", {"step": 2, "progress": (i + p) / len(highlights)})
 
-        final_output_path = unique_output_path(output_dir, h['title'], i)
         with heavy(cancel):
+            final_output_path = unique_output_path(output_dir, h['title'], i)  # chosen under the lock: parallel jobs can't pick the same name
             subclips = render_clip(video_path, final_output_path, words_data, h, st, opts, logo_path=logo_path,
                                    music_path=music_path, remove_silence=remove_silence, tmp_dir=tmp_dir, tag=str(i),
                                    cancel=cancel, on_progress=_clip_progress)

@@ -276,9 +276,12 @@ def installed_models() -> List[str]:
 
 
 def migrate_default_model(current: str, installed: List[str]) -> str:
-    """Old settings say llama3.1 (the previous default): move them to the new default if it is installed."""
-    if (current or "").removesuffix(":latest") == LEGACY_MODEL and _has_model(DEFAULT_MODEL, installed):
-        return DEFAULT_MODEL
+    """Old settings say llama3.1 (the previous default): move them to the best installed Qwen (same preference
+    order as resolve_model: qwen-uncensored, qwen3.5:27b, qwen2.5:14b, any other Qwen); no Qwen: keep `current`."""
+    if (current or "").removesuffix(":latest") == LEGACY_MODEL:
+        best = best_installed_model(installed)
+        if best and "qwen" in best.lower():
+            return best
     return current
 
 
@@ -295,6 +298,14 @@ def best_installed_model(installed: List[str]) -> Optional[str]:
     if LEGACY_MODEL in names:
         return LEGACY_MODEL
     return names[0] if names else None
+
+
+def effective_model(name: str, installed: List[str]) -> Optional[str]:
+    """What resolve_model would pick, without printing or raising: None when Ollama has no model at all."""
+    name = (name or DEFAULT_MODEL).strip()
+    if _has_model(name, installed):
+        return name
+    return best_installed_model(installed)
 
 
 def resolve_model(name: str, installed: List[str]) -> str:

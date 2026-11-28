@@ -23,7 +23,8 @@ def studio_settings():
         "remove_silence": s.get("remove_silence", True),
         "music_path": music if music and os.path.exists(music) else None,
         "options": {k: s[k] for k in ("whisper_model", "categories", "clip_min", "clip_max", "max_clips",
-                                      "silence_gap", "music_volume", "mirror", "filters", "num_ctx") if k in s},
+                                      "silence_gap", "music_volume", "mirror", "filters", "num_ctx", "smart_crop",
+                                      "duck_music", "codec", "quality", "cut_hardsubs", "hardsub_band") if k in s},
     }
 
 # Replace 'YOUR_BOT_TOKEN' with the token from BotFather

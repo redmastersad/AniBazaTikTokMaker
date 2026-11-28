@@ -89,6 +89,7 @@ import tiktok_api  # noqa: E402
 import tiktok_queue  # noqa: E402
 from analyzer import (CATEGORIES, DEFAULT_CATEGORIES, DEFAULT_MODEL, DEFAULT_NUM_CTX, LEGACY_MODEL,  # noqa: E402
                       AnalysisError, migrate_default_model, normalize_num_ctx)
+import analyzer  # noqa: E402
 import review  # noqa: E402
 from main import rerender_clip as render_one_clip  # noqa: E402
 from main import (DEFAULT_OPTIONS, parse_episode_name, process_video,  # noqa: E402
@@ -568,6 +569,7 @@ class Api:
         self._media = MediaServer(lambda: self._settings["out_dir"])
         self._frame_sem = threading.Semaphore(2)
         self._rr = {"status": "idle"}  # state of the single running «Перемонтировать»
+        self._rr_cancel = threading.Event()
         try:
             review.cleanup_frames(7)
         except Exception as e:
@@ -625,7 +627,12 @@ class Api:
         return {"name": os.path.splitext(files[0])[0], "uri": _data_uri(os.path.join(folder, files[0]), mime)}
 
     def system(self):
-        return self._sys.get()
+        d = self._sys.get()
+        o = d.get("ollama") or {}
+        # the model the analysis would really use (the chosen one or the fallback), from the cached model list
+        d["model_effective"] = (analyzer.effective_model(self._settings.get("ollama_model"), o.get("models") or [])
+                                if o.get("ok") else None)
+        return d
 
     # --- auto-update (the update itself runs in run_tiktok_ai.bat before the window opens)
     def update_info(self):
@@ -648,6 +655,8 @@ class Api:
         """Restarts through run_tiktok_ai.bat, which downloads the update first."""
         if self._jobs.running:
             return {"error": "Дождись конца нарезки или отмени её"}
+        if self._rr.get("status") == "running":
+            return {"error": "Идёт перемонтаж клипа: дождись конца или отмени его"}
         bat = os.path.join(APP_DIR, "run_tiktok_ai.bat")
         if not sys.platform.startswith("win") or not os.path.exists(bat):
             return {"error": "Перезапусти программу вручную"}
@@ -930,21 +939,32 @@ class Api:
         with self._rr_lock:
             if self._rr.get("status") == "running":
                 return {"error": "Уже идёт перемонтаж другого клипа"}
+            self._rr_cancel = cancel = threading.Event()
             self._rr = {"status": "running", "file": fn, "title": title or entry.get("title", ""), "progress": 0.0,
                         "notice": "", "error": ""}
 
         def work():
             try:
                 new = render_one_clip(entry, out_dir, start, end, title, style=s["style"], options=options, music_path=music_path,
-                                      remove_silence=bool(s["remove_silence"]),
+                                      remove_silence=bool(s["remove_silence"]), cancel=cancel,
                                       on_progress=lambda p: self._rr.update(progress=p),
                                       notice=lambda m: (print(m), self._rr.update(notice=m)))
                 self._rr.update(status="done", progress=1.0, message=new.get("note", ""), file=new["file"])
+            except Cancelled:  # render_clip has already removed the .part file; the old clip is untouched
+                self._rr.update(status="cancelled", error="")
             except Exception as e:
                 traceback.print_exc()
                 self._rr.update(status="error", error=str(e)[:300] or "Не получилось")
         threading.Thread(target=work, daemon=True).start()
         return {"ok": True}
+
+    def rerender_cancel(self):
+        """Stops the running «Перемонтировать» (the old clip stays as it was)."""
+        with self._rr_lock:
+            if self._rr.get("status") != "running":
+                return False
+            self._rr_cancel.set()
+        return True
 
     # --- review of the AI moments before montage
     def review_text(self, job_id, start, end):

@@ -129,7 +129,12 @@ def find_source_path(source_name: str):
     if not source_name:
         return None
     jobs_dir = _dir("jobs")
-    for fn in sorted(os.listdir(jobs_dir), key=lambda f: -os.path.getmtime(os.path.join(jobs_dir, f))):
+    def _mtime(f):
+        try:
+            return os.path.getmtime(os.path.join(jobs_dir, f))
+        except OSError:  # the file vanished between listdir and stat
+            return 0.0
+    for fn in sorted(os.listdir(jobs_dir), key=lambda f: -_mtime(f)):
         data = _read_json(os.path.join(jobs_dir, fn))
         p = data.get("path") if isinstance(data, dict) else None
         if p and os.path.basename(p) == source_name and os.path.isfile(p):
@@ -207,7 +212,7 @@ def apply_edits(highlights: list, edits: list, duration: float = 0.0) -> list:
             h["title"] = title or h.get("title") or f"Момент {n}"
             h.setdefault("overlay", h["title"])
         else:
-            h = {"title": title or f"Момент {n}", "overlay": title, "explanation": "Добавлено вручную",
+            h = {"title": title or "Свой момент", "overlay": title, "explanation": "Добавлено вручную",
                  "category": "manual", "score": 5}
         h["start"], h["end"] = round(start, 2), round(end, 2)
         result.append(h)

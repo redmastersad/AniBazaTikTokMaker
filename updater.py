@@ -24,7 +24,7 @@ UA = {"User-Agent": "AniBaza-TikTok-Studio-updater"}
 
 # never written by the updater even if the repository has them
 SKIP_PREFIXES = ("venv/", "env/", "output/", "_tmp/", "_webview/", "youtube_profile/", ".git/",
-                 "tests/", ".github/")
+                 "tests/", ".github/", "Assets/AppMusic/")
 SKIP_FILES = {"settings.json", "presets.json", "uploads.json", ".env", "version.txt",
               "tiktok_config.json", "tiktok_token.json", "tiktok_queue.json", "channel_name.txt",
               "requirements-dev.txt"}
@@ -51,7 +51,7 @@ def remote_version(timeout: float = 6.0) -> str:
 def update_available() -> tuple[bool, str, str]:
     """(available, local, remote) — for the app's «есть обновление» badge. Never raises."""
     loc = local_version()
-    if os.path.isdir(os.path.join(APP_DIR, ".git")):
+    if os.path.exists(os.path.join(APP_DIR, ".git")):
         return False, loc or "git", ""
     try:
         rem = remote_version()
@@ -106,7 +106,7 @@ def apply_update(sha: str) -> list[str]:
 
 
 def main() -> int:
-    if os.environ.get("ANIBAZA_NO_UPDATE") or os.path.isdir(os.path.join(APP_DIR, ".git")):
+    if os.environ.get("ANIBAZA_NO_UPDATE") or os.path.exists(os.path.join(APP_DIR, ".git")):
         return 0
     print("Проверяю обновления...")
     try:
