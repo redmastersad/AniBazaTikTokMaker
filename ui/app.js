@@ -414,7 +414,7 @@ function renderRun() {
   const moments = cur.moments.length ? cur.moments.map(m => `<div class="moment ${m.status === 'run' ? 'run' : ''}"><span class="time">${fmtT(m.start)}–${fmtT(m.end)}</span>
       <div style="min-width:0"><b>${esc(m.title)}</b><div class="mute small">${esc(catLabel(m.category))}${m.why ? ' · ' + esc(m.why) : ''}</div></div>
       ${m.status === 'done' ? '<span class="pill g">готов</span>' : m.status === 'run' ? `<span class="pill p">монтаж ${Math.round((m.progress || 0) * 100)}%</span>` : '<span class="pill m">в очереди</span>'}</div>`).join('')
-    : `<div class="mute small">${cur.status === 'empty' ? 'ИИ прочитал серию и не нашёл подходящих моментов. Попробуй больше категорий или другую серию.' : cur.status === 'error' ? `<span style="color:var(--red)">ИИ не сработал: ${esc(cur.error)}</span>` : 'Моменты появятся после расшифровки.'}</div>`;
+    : `<div class="mute small">${cur.status === 'empty' ? 'ИИ прочитал серию и не нашёл подходящих моментов. Попробуй больше категорий или другую серию.' : cur.status === 'error' && cur.step === 1 ? `<span style="color:var(--red)">ИИ не сработал: ${esc(cur.error)}</span>` : 'Моменты появятся после расшифровки.'}</div>`;
   box.innerHTML = head + `
   <div class="card job">
     <div style="display:flex;gap:14px;align-items:center"><div class="th" style="width:96px;${cur.thumb ? `background-image:url(${cur.thumb})` : ''}"><b>${cur.duration ? fmtT(cur.duration) : ''}</b></div>

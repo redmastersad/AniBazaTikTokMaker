@@ -339,3 +339,44 @@ def test_moment_from_overlap_found_by_two_blocks_is_one_clip(fake, words):
     res = analyzer.find_highlights(words)
     assert len(res) == 1 and res[0]["title"] == "Блок 1", "the higher-scored twin wins"
     assert not [b for b in o.generate if "ranking" in b["format"]["properties"]], "one candidate: nothing to rank"
+
+
+# ------------------------------------------------------------------ edge cases found in review
+
+def test_dense_text_does_not_explode_into_hundreds_of_blocks():
+    # very dense speech: a block by tokens is shorter than the usual 60 s overlap
+    words, t = [], 0.0
+    for n in range(700):
+        for k in range(28):
+            w = "сверхъестественный" + ("." if k == 27 else "")
+            words.append({"word": " " + w, "start": t, "end": t + 0.07, "probability": 0.95})
+            t += 0.074
+    lines = analyzer._split_lines(words)
+    blocks = analyzer.plan_blocks(lines, 8192)
+    steps = [b[0]["start"] - a[0]["start"] for a, b in zip(blocks, blocks[1:])]
+    assert min(steps) >= 0.5 * min(b[-1]["end"] - b[0]["start"] for b in blocks[:-1])
+    assert {ln["i"] for blk in blocks for ln in blk} == {ln["i"] for ln in lines}
+
+
+def test_failed_ranking_keeps_the_block_results(fake, words, monkeypatch):
+    o = fake(moments=lambda ids, n: [moment(ids, 0.5)])
+    blocks = len(analyzer.plan_blocks(analyzer._split_lines(analyzer.clean_words(words)), 32768))
+    real_post = o.post
+
+    def post(url, json=None, **kw):
+        if json.get("keep_alive") != 0 and "ranking" in json["format"]["properties"]:
+            o.posts.append(dict(json))
+            return response(500, {"error": "model requires more system memory (20.1 GiB) than is available"})
+        return real_post(url, json=json, **kw)
+
+
+    monkeypatch.setattr(analyzer.httpx, "post", post)
+    res = analyzer.find_highlights(words)
+    assert len(res) >= 2 and len(o.blocks) == blocks and len(o.unloads) == 1
+
+
+def test_garbage_numbers_from_the_model_are_ignored(fake, words):
+    bad = [{"key_line": float("inf"), "first_line": 1, "last_line": 2, "category": "hype", "why": "", "score": 9,
+            "title": "x"}, "строка вместо объекта", {"key_line": "abc"}]
+    o = fake(moments=lambda ids, n: bad + [moment(ids, 0.5)], ranking=lambda n: [float("inf"), 99, -1, "x", 0])
+    assert analyzer.find_highlights(words)

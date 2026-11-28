@@ -300,7 +300,7 @@ def _ollama_error(status: int, text: str, model: str, num_ctx: int) -> AnalysisE
         return AnalysisError(
             f"Ollama не хватило памяти для «{model}» (контекст {num_ctx}). Закрой игры и тяжёлые программы "
             f"или уменьши «Память нейросети (контекст)» в Настройках. Ответ Ollama: {text[:300]}")
-    return AnalysisError(f"Ollama вернула ошибку {status} для «{model}»: {text[:300] or 'без текста'}")
+    return AnalysisError(f"Ollama вернула ошибку для «{model}» (код {status}): {text[:300] or 'без текста'}")
 
 
 def _error_text(r: httpx.Response) -> str:
@@ -565,7 +565,8 @@ def plan_blocks(lines: List[dict], num_ctx: int, cats: List[str] | None = None,
         if j >= n:
             break
         span = blk[-1]["end"] - blk[0]["start"]
-        back_to = blk[-1]["end"] - max(BLOCK_OVERLAP_MIN, min(BLOCK_OVERLAP_MAX, span * 0.2))
+        # the overlap is 1-2 minutes, but never more than 40% of the block (tiny blocks must still move on)
+        back_to = blk[-1]["end"] - min(span * 0.4, max(BLOCK_OVERLAP_MIN, min(BLOCK_OVERLAP_MAX, span * 0.2)))
         i = max(i + 1, next((k for k in range(i + 1, j) if lines[k]["start"] >= back_to), j))
     return blocks
 
@@ -738,7 +739,7 @@ def _candidate(m: dict, blk_ids: set, lines: List[dict], cats: List[str], min_le
     try:
         key, a, z = int(m["key_line"]), int(m["first_line"]), int(m["last_line"])
         score = float(m.get("score", 5))
-    except (KeyError, TypeError, ValueError):
+    except (KeyError, TypeError, ValueError, OverflowError):
         return None
     if key not in blk_ids:
         return None
@@ -874,7 +875,7 @@ def _analyze(lines, blocks, model_name, cats, min_len, max_len, max_clips, num_c
         try:
             res = _ask(model_name, _rank_prompt(pool, lines, num_ctx), _RANK_SCHEMA,
                        num_predict=_rank_predict(len(pool)), num_ctx=num_ctx, calls=calls)
-        except BadAnswer as e:
+        except AnalysisError as e:  # ranking is optional: the block results are not thrown away
             res = {}
             print(f"Ошибка ИИ при сравнении моментов: {e} Беру оценки по частям.")
         order = []
@@ -882,7 +883,7 @@ def _analyze(lines, blocks, model_name, cats, min_len, max_len, max_clips, num_c
         for r in ranking if isinstance(ranking, list) else []:
             try:
                 k = int(r["id"]) if isinstance(r, dict) else int(r)
-            except (KeyError, TypeError, ValueError):
+            except (KeyError, TypeError, ValueError, OverflowError):
                 continue
             if 0 <= k < len(pool) and k not in order:
                 order.append(k)
