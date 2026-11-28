@@ -1,14 +1,17 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import re
+import threading
 import time
 
 from dotenv import load_dotenv
 
 from analyzer import clean_words, find_highlights
+import review
 from manual import subtitles_to_words
 from style import APP_DIR, normalize_style, resolve_logo
 from subtitles import generate_ass_subtitles
@@ -16,6 +19,7 @@ from transcriber import transcribe_video
 from video_editor import Cancelled, format_video
 
 CLIPS_INDEX = "clips.json"
+CLIPS_LOCK = threading.RLock()  # clips.json is read-modify-written by the worker, the UI and re-render
 
 DEFAULT_OPTIONS = {
     "whisper_model": "large-v3",
@@ -36,6 +40,8 @@ DEFAULT_OPTIONS = {
     "subs_file": None,        # ready .ass/.srt: used instead of Whisper
     "moments": None,          # typed timecodes [{start, end, title}]
     "moments_plus_ai": True,  # True: the AI still picks its moments too; False: only the typed ones
+    "review_moments": False,  # pause after analysis so the user can edit the moments (needs on_review)
+    "reuse_analysis": True,   # a saved analysis of the same file + options is reused (e.g. after closing the app)
 }
 
 
@@ -86,6 +92,41 @@ def write_clips_index(output_dir: str, items: list):
     os.replace(tmp, path)
 
 
+HEAVY_LOCK = threading.Lock()  # one GPU/CPU-heavy stage at a time: Whisper, the AI model, ffmpeg (jobs and re-renders)
+REPLACE_TRIES, REPLACE_PAUSE = 6, 0.7
+
+
+@contextlib.contextmanager
+def heavy(cancel=None):
+    while not HEAVY_LOCK.acquire(timeout=0.3):
+        if cancel is not None and cancel.is_set():
+            raise Cancelled()
+    try:
+        yield
+    finally:
+        HEAVY_LOCK.release()
+
+
+def replace_with_retry(src: str, dst: str) -> bool:
+    """os.replace that waits for a file held by a player / the upload / the video server (Windows). False if it never opened up."""
+    for n in range(REPLACE_TRIES):
+        try:
+            os.replace(src, dst)
+            return True
+        except PermissionError:
+            if n < REPLACE_TRIES - 1:
+                time.sleep(REPLACE_PAUSE)
+    return False
+
+
+def update_clips_index(output_dir: str, fn):
+    """Atomic read-modify-write of clips.json: fn(list) returns the new list."""
+    with CLIPS_LOCK:
+        items = fn(read_clips_index(output_dir))
+        write_clips_index(output_dir, items)
+        return items
+
+
 def _wait_if_paused(pause, cancel):
     while pause is not None and pause.is_set():
         if cancel is not None and cancel.is_set():
@@ -95,9 +136,148 @@ def _wait_if_paused(pause, cancel):
         raise Cancelled()
 
 
+def unique_output_path(output_dir: str, title: str, i: int = 0) -> str:
+    safe_title = re.sub(r'[\/*?:"<>|]', "", title).strip()[:80] or f"Highlight_{i + 1}"
+    path = os.path.join(output_dir, f"{safe_title}.mp4")
+    counter = 1
+    while os.path.exists(path):
+        path = os.path.join(output_dir, f"{safe_title}_{counter}.mp4")
+        counter += 1
+    return path
+
+
+def render_clip(video_path: str, final_output_path: str, words_data: list, h: dict, st: dict, opts: dict, *,
+                logo_path=None, music_path=None, remove_silence: bool = True, tmp_dir: str, tag: str = "0",
+                cancel=None, on_progress=None, side_ok: bool = False, out: dict | None = None) -> list:
+    """Subtitles + one ffmpeg pass for one moment `h`. Writes to <file>.part and moves it over the target
+    (an existing file is replaced, with retries). If the target stays busy and side_ok, the new clip is saved next
+    to it as <name>_новый.mp4, the old file is untouched, and out["path"] says where the result is.
+    Returns the subclips (their length is the clip duration)."""
+    ass_path = os.path.join(tmp_dir, f"subs_{os.getpid()}_{tag}.ass")
+    subclips = get_subclips(words_data, h['start'], h['end'], max_silence=float(opts["silence_gap"]),
+                            remove_silence=remove_silence)
+    generate_ass_subtitles(words_data, ass_path, subclips, style=st, title=h.get('overlay', h['title']),
+                           hook=h.get("hook") or h["title"])
+    part_path = final_output_path + ".part"
+    try:
+        format_video(video_path, part_path, subclips, logo_path=logo_path, music_path=music_path,
+                     ass_path=ass_path, logo_box=st["logo"], music_volume_db=float(opts["music_volume"]),
+                     mirror=bool(opts["mirror"]), filters=bool(opts["filters"]),
+                     smart_crop=bool(opts["smart_crop"]), duck_music=bool(opts["duck_music"]),
+                     codec=str(opts["codec"]), quality=int(opts["quality"]),
+                     crop_bottom=float(opts["hardsub_band"]) / 100 if opts.get("cut_hardsubs") else 0.0, cancel=cancel,
+                     on_progress=on_progress)
+        if out is not None:
+            out["path"] = final_output_path
+        if not replace_with_retry(part_path, final_output_path):
+            if not side_ok:
+                raise PermissionError(f"Файл {os.path.basename(final_output_path)} занят другой программой")
+            side = os.path.splitext(final_output_path)[0] + "_новый.mp4"
+            if not replace_with_retry(part_path, side):
+                raise PermissionError("Старый клип и «_новый» файл заняты другой программой. Закрой плеер и повтори")
+            if out is not None:
+                out["path"] = side
+    except BaseException:
+        if os.path.exists(part_path):
+            try:
+                os.remove(part_path)
+            except OSError:
+                pass
+        raise
+    finally:
+        if os.path.exists(ass_path):
+            try:
+                os.remove(ass_path)
+            except OSError:
+                pass
+    return subclips
+
+
+def make_entry(final_output_path: str, h: dict, subclips: list, video_path: str, show: str, episode: str) -> dict:
+    return {
+        "file": os.path.basename(final_output_path),
+        "title": h['title'],
+        "why": h.get("explanation", ""),
+        "category": h.get("category", ""),
+        "score": h.get("score", 3),
+        "duration": round(sum(e - s for s, e in subclips), 1),
+        "source": os.path.basename(video_path),
+        "source_path": os.path.abspath(video_path),  # lets «Перемонтировать» find the episode again
+        "show": show,
+        "episode": episode,
+        "start": h['start'],
+        "end": h['end'],
+        "created": time.time(),
+    }
+
+
+def rerender_clip(entry: dict, output_dir: str, start: float, end: float, title: str, *, style: dict | None = None,
+                  options: dict | None = None, music_path: str | None = None, remove_silence: bool = True,
+                  source_path: str | None = None, on_progress=None, cancel=None, notice=None) -> dict:
+    """
+    Re-renders one finished clip with new bounds/title and the CURRENT style, replacing the file and its
+    clips.json entry. Uses the cached transcript; if there is none, transcribes again (and says so via notice()).
+    Returns the new entry. Raises ValueError/FileNotFoundError with a human readable message.
+    """
+    opts = dict(DEFAULT_OPTIONS)
+    opts.update(options or {})
+    st = normalize_style(style)
+    say = notice or print
+    fn = os.path.basename(entry.get("file", ""))
+    target = os.path.join(output_dir, fn)
+    if not fn or not os.path.isfile(target):
+        raise FileNotFoundError("Файл клипа не найден")
+    video_path = source_path or entry.get("source_path") or ""
+    if not os.path.isfile(video_path):
+        video_path = review.find_source_path(entry.get("source", "")) or ""
+    if not os.path.isfile(video_path):
+        raise FileNotFoundError(f"Не нашёл исходную серию «{entry.get('source') or '?'}». Добавь её в очередь, чтобы программа запомнила путь")
+    title = (title or "").strip() or entry.get("title") or "Клип"
+    if end - start < review.MIN_CLIP:
+        raise ValueError("Конец должен быть позже начала")
+    cached = review.load_job_cache(video_path)
+    words_data = (cached or {}).get("words_data")  # already cleaned by process_video (or built from subtitles)
+    if not words_data:
+        words_data = review.load_transcript(video_path, opts["whisper_model"])
+        if words_data:
+            words_data = clean_words(words_data)
+    if not words_data and not (cached and cached.get("words_data") == []):  # [] = a manual-timecodes run without subtitles
+        if opts.get("subs_file"):
+            words_data = subtitles_to_words(opts["subs_file"])
+        else:
+            say("Расшифровки этой серии нет в кэше: распознаю речь заново, это займёт время")
+            with heavy(cancel):
+                _, words_data = transcribe_video(video_path, model_size=opts["whisper_model"], cancel=cancel)
+            review.save_transcript(video_path, words_data, opts["whisper_model"])
+        words_data = clean_words(words_data)
+    tmp_dir = os.path.join(APP_DIR, "_tmp")
+    os.makedirs(tmp_dir, exist_ok=True)
+    h = {"start": float(start), "end": float(end), "title": title, "overlay": title,
+         "explanation": entry.get("why", ""), "category": entry.get("category", ""), "score": entry.get("score", 3)}
+    res = {}
+    with heavy(cancel):
+        subclips = render_clip(video_path, target, words_data, h, st, opts, logo_path=resolve_logo(st), music_path=music_path,
+                               remove_silence=remove_silence, tmp_dir=tmp_dir, tag="re", cancel=cancel,
+                               on_progress=on_progress, side_ok=True, out=res)
+    final = res.get("path") or target
+    new = dict(entry)
+    new.update(make_entry(final, h, subclips, video_path, entry.get("show", ""), entry.get("episode", "")))
+    if final != target:
+        new["note"] = f"Старый файл был занят: новый клип сохранён как «{os.path.basename(final)}», старый не тронут"
+        say(new["note"])
+    new["created"] = entry.get("created", new["created"])
+    new["rerendered"] = time.time()
+    def _replace(items):
+        items = [c for c in items if c.get("file") != new["file"] or c.get("file") == fn]  # no twin of a «_новый» file
+        out = [new if c.get("file") == fn else c for c in items]
+        return out if any(c.get("file") == fn for c in items) else out + [new]
+    update_clips_index(output_dir, _replace)
+    return new
+
+
 def process_video(video_path: str, output_dir: str, logo_path: str = None, music_path: str = None,
                   remove_silence: bool = True, ai_model: str = "llama3.1", style: dict | None = None,
-                  options: dict | None = None, on_event=None, cancel=None, pause=None):
+                  options: dict | None = None, on_event=None, cancel=None, pause=None, on_review=None):
     """
     Full pipeline for one episode. Returns the list of generated clip paths.
     on_event(kind, data) reports progress to the app: step / moments / clip_start / clip_progress / clip_done.
@@ -127,9 +307,15 @@ def process_video(video_path: str, output_dir: str, logo_path: str = None, music
         print("Manual timecodes and no subtitles: skipping Whisper")
         words_data = []
     else:
-        _, words_data = transcribe_video(
-            video_path, model_size=opts["whisper_model"],
-            on_progress=lambda p: emit("step", {"step": 0, "progress": p}), cancel=cancel)
+        words_data = review.load_transcript(video_path, opts["whisper_model"])  # same file + model: never run Whisper twice
+        if words_data:
+            print("Расшифровка взята из кэша, Whisper не запускаю")
+        else:
+            with heavy(cancel):
+                _, words_data = transcribe_video(
+                    video_path, model_size=opts["whisper_model"],
+                    on_progress=lambda p: emit("step", {"step": 0, "progress": p}), cancel=cancel)
+            review.save_transcript(video_path, words_data, opts["whisper_model"])
     emit("step", {"step": 0, "progress": 1, "words": len(words_data)})
     _wait_if_paused(pause, cancel)
 
@@ -140,7 +326,13 @@ def process_video(video_path: str, output_dir: str, logo_path: str = None, music
         words_data = clean_words(words_data)  # drop Whisper junk («Субтитры сделал…») from subtitles too
     report = os.path.join(APP_DIR, "_tmp", "analysis_" + re.sub(r"[^\w\-]+", "_", f"{show}_{episode}")[:80] + ".json")
     highlights = []
-    if manual_moments:
+    sig = review.options_signature(opts, ai_model)
+    saved = review.load_job_cache(video_path) if opts.get("reuse_analysis", True) else None
+    reused = bool(saved and saved.get("status") == "review" and saved.get("signature") == sig and saved.get("highlights"))
+    if reused:
+        print("Нашёл сохранённый анализ этой серии, ИИ не запускаю")
+        highlights = saved["highlights"]
+    if manual_moments and not reused:
         print(f"Using {len(manual_moments)} hand-typed timecodes" + (" only" if only_manual else " + AI moments"))
         highlights = [{
             "start": float(m["start"]), "end": float(m["end"]),
@@ -148,11 +340,12 @@ def process_video(video_path: str, output_dir: str, logo_path: str = None, music
             "overlay": m.get("title") or "",
             "explanation": "Таймкоды вручную", "category": "manual", "score": 5,
         } for n, m in enumerate(manual_moments, 1)]
-    if not only_manual:
-        ai = find_highlights(words_data, model_name=ai_model, categories=opts["categories"],
-                             min_len=opts["clip_min"], max_len=opts["clip_max"], max_clips=opts["max_clips"],
-                             video_path=video_path, report_path=report, cancel=cancel,
-                             on_progress=lambda p: emit("step", {"step": 1, "progress": p}))
+    if not only_manual and not reused:
+        with heavy(cancel):
+            ai = find_highlights(words_data, model_name=ai_model, categories=opts["categories"],
+                                 min_len=opts["clip_min"], max_len=opts["clip_max"], max_clips=opts["max_clips"],
+                                 video_path=video_path, report_path=report, cancel=cancel,
+                                 on_progress=lambda p: emit("step", {"step": 1, "progress": p}))
         # skip AI moments that mostly repeat a typed one
         for h in ai or []:
             if not any(min(h["end"], m["end"]) - max(h["start"], m["start"]) > 0.5 * (h["end"] - h["start"])
@@ -163,6 +356,17 @@ def process_video(video_path: str, output_dir: str, logo_path: str = None, music
     if not highlights:
         print("No highlights found by AI.")
         return []
+    if not reused:
+        review.save_job_cache(video_path, words_data, highlights, sig, "review")
+    if on_review is not None and opts.get("review_moments"):
+        print("\n--- Проверка моментов ---")
+        chosen = on_review(highlights, words_data)
+        if chosen is None:
+            print("Серия пропущена пользователем")
+            return []
+        highlights = chosen
+        review.save_job_cache(video_path, words_data, highlights, sig, "review")  # keep the edits if the app closes now
+        emit("moments", {"moments": highlights})
     _wait_if_paused(pause, cancel)
 
     os.makedirs(output_dir, exist_ok=True)
@@ -178,69 +382,22 @@ def process_video(video_path: str, output_dir: str, logo_path: str = None, music
         emit("clip_start", {"index": i})
         emit("step", {"step": 2, "progress": i / len(highlights)})
 
-        safe_title = re.sub(r'[\\/*?:"<>|]', "", h['title']).strip()[:80] or f"Highlight_{i + 1}"
-        final_output_path = os.path.join(output_dir, f"{safe_title}.mp4")
-        counter = 1
-        while os.path.exists(final_output_path):
-            final_output_path = os.path.join(output_dir, f"{safe_title}_{counter}.mp4")
-            counter += 1
-
-        ass_path = os.path.join(tmp_dir, f"subs_{os.getpid()}_{i}.ass")
-        subclips = get_subclips(words_data, h['start'], h['end'], max_silence=float(opts["silence_gap"]),
-                                remove_silence=remove_silence)
-        generate_ass_subtitles(words_data, ass_path, subclips, style=st, title=h.get('overlay', h['title']),
-                               hook=h.get("hook") or h["title"])
-
         def _clip_progress(p, i=i):
             emit("clip_progress", {"index": i, "progress": p})
             emit("step", {"step": 2, "progress": (i + p) / len(highlights)})
 
-        part_path = final_output_path + ".part"
-        try:
-            format_video(video_path, part_path, subclips, logo_path=logo_path, music_path=music_path,
-                         ass_path=ass_path, logo_box=st["logo"], music_volume_db=float(opts["music_volume"]),
-                         mirror=bool(opts["mirror"]), filters=bool(opts["filters"]),
-                         smart_crop=bool(opts["smart_crop"]), duck_music=bool(opts["duck_music"]),
-                         codec=str(opts["codec"]), quality=int(opts["quality"]),
-                         crop_bottom=float(opts["hardsub_band"]) / 100 if opts.get("cut_hardsubs") else 0.0, cancel=cancel,
-                         on_progress=_clip_progress)
-            os.replace(part_path, final_output_path)
-        except BaseException:
-            if os.path.exists(part_path):
-                try:
-                    os.remove(part_path)
-                except OSError:
-                    pass
-            raise
-        finally:
-            if os.path.exists(ass_path):
-                try:
-                    os.remove(ass_path)
-                except OSError:
-                    pass
-
-        duration = sum(e - s for s, e in subclips)
-        entry = {
-            "file": os.path.basename(final_output_path),
-            "title": h['title'],
-            "why": h.get("explanation", ""),
-            "category": h.get("category", ""),
-            "score": h.get("score", 3),
-            "duration": round(duration, 1),
-            "source": os.path.basename(video_path),
-            "show": show,
-            "episode": episode,
-            "start": h['start'],
-            "end": h['end'],
-            "created": time.time(),
-        }
-        index = read_clips_index(output_dir)
-        index.append(entry)
-        write_clips_index(output_dir, index)
+        final_output_path = unique_output_path(output_dir, h['title'], i)
+        with heavy(cancel):
+            subclips = render_clip(video_path, final_output_path, words_data, h, st, opts, logo_path=logo_path,
+                                   music_path=music_path, remove_silence=remove_silence, tmp_dir=tmp_dir, tag=str(i),
+                                   cancel=cancel, on_progress=_clip_progress)
+        entry = make_entry(final_output_path, h, subclips, video_path, show, episode)
+        update_clips_index(output_dir, lambda items: items + [entry])
 
         generated_files.append(final_output_path)
         emit("clip_done", {"index": i, "file": final_output_path, "entry": entry})
 
+    review.mark_job_cache(video_path, "done")  # a finished episode is analysed again next time
     emit("step", {"step": 3, "progress": 1})
     print("\n=== All Done! ===")
     return generated_files
