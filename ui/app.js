@@ -20,7 +20,44 @@ const SAFE = {
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const api = () => window.pywebview.api;
+/* Все вызовы Python идут через обёртку: сбой попадает в баннер ошибки (по-русски), а не пропадает молча. */
+const API_RU = {
+  init: 'загрузить программу', pick_videos: 'добавить серии', start: 'запустить нарезку', pause: 'поставить на паузу', resume: 'продолжить', cancel: 'отменить обработку',
+  queue_remove: 'убрать серию', queue_clear_finished: 'очистить список', job_pick_subs: 'прикрепить субтитры', job_clear_subs: 'убрать субтитры', job_set_timecodes: 'сохранить таймкоды',
+  pick_out_dir: 'выбрать папку', pick_music: 'добавить трек', pick_logo: 'добавить логотип', pick_font: 'добавить шрифт', system_fonts: 'прочитать шрифты Windows', add_system_font: 'добавить шрифт',
+  save_settings: 'сохранить настройки', save_preset: 'сохранить пресет', delete_preset: 'удалить пресет', clips: 'загрузить список клипов', open_clip: 'открыть клип', open_folder: 'открыть папку',
+  delete_clips: 'удалить клипы', open_url: 'открыть ссылку', upload_enqueue: 'поставить клипы в очередь на YouTube', upload_start: 'запустить заливку на YouTube', upload_update: 'изменить запись в очереди',
+  upload_remove: 'убрать из очереди', upload_clear_done: 'очистить очередь', yt_login: 'войти в YouTube', update_now: 'обновить программу',
+  tt_account: 'получить данные TikTok', tt_save_keys: 'сохранить ключи TikTok', tt_login: 'войти в TikTok', tt_add_folder: 'добавить папку в TikTok', tt_add_files: 'добавить файлы в TikTok',
+  tt_add_gdrive: 'прочитать Google Диск', tt_add_clips: 'поставить клипы в очередь TikTok', tt_start: 'запустить заливку в TikTok', tt_stop: 'остановить заливку', tt_clear_done: 'убрать готовые',
+  tt_update: 'изменить запись в очереди TikTok', tt_remove: 'убрать из очереди TikTok',
+  review_submit: 'запустить монтаж', review_skip: 'пропустить серию', set_clip_title: 'сохранить название клипа', rerender_clip: 'запустить перемонтаж',
+};
+const API_QUIET = new Set(['init', 'progress', 'system', 'update_info', 'font_data', 'logo_data', 'app_music', 'review_text', 'review_frame']);   // эти сбои обрабатывает вызывающий код
+function ruErr(e) {
+  const m = String((e && e.message) || e || '').trim();
+  if (/^HTTP \d+/.test(m)) return `программа не ответила (${m})`;
+  if (/^(TypeError: )?Failed to fetch|^NetworkError/i.test(m)) return 'нет связи с программой';
+  if (e instanceof TypeError || /^(Reference|Type|Syntax)Error/.test(m)) return 'внутренняя ошибка интерфейса (' + m + ')';
+  return m || 'неизвестная ошибка';
+}
+let _apiRaw, _apiWrapped;
+const api = () => {
+  const raw = window.pywebview.api;
+  if (_apiRaw === raw) return _apiWrapped;
+  _apiRaw = raw;
+  return _apiWrapped = new Proxy({}, {
+    get: (_, name) => (...args) => {
+      const onFail = e => {
+        if (!API_QUIET.has(name)) showError(`Не удалось ${API_RU[name] || 'выполнить действие'}: ${ruErr(e)}`, { key: 'api:' + name });
+        if (API_QUIET.has(name)) console.warn(name, e);
+        const err = e instanceof Error ? e : new Error(String(e)); err.shown = !API_QUIET.has(name) || name === 'init'; throw err;
+      };
+      let p; try { p = Promise.resolve(raw[name](...args)); } catch (e) { p = Promise.reject(e); }
+      return p.catch(onFail);
+    },
+  });
+};
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 const fmtT = s => { s = Math.max(0, Math.round(s || 0)); const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), x = s % 60; return (h ? h + ':' + String(m).padStart(2, '0') : m) + ':' + String(x).padStart(2, '0'); };
 const fmtSize = b => b > 1e9 ? (b / 1e9).toFixed(1) + ' ГБ' : Math.round(b / 1e6) + ' МБ';
@@ -28,26 +65,74 @@ const stars = n => n ? '★'.repeat(n) + '☆'.repeat(5 - n) : '';
 const catLabel = id => (S.categories.find(c => c.id === id) || {}).label || '';
 const plural = (n, a, b, c) => { const m10 = n % 10, m100 = n % 100; return m10 === 1 && m100 !== 11 ? a : (m10 >= 2 && m10 <= 4 && (m100 < 10 || m100 >= 20) ? b : c); };
 const epName = j => j.show + (j.episode ? ' — ' + j.episode : '');
+/* иконки в стиле навигации: 24x24, обводка currentColor */
+const IC = {
+  chat: '<path d="M4 5h16v11H9l-5 4z"/>', clock: '<circle cx="12" cy="13" r="8"/><path d="M12 9v4l2.5 2M9 2h6"/>', folder: '<path d="M3 6h6l2 2h10v11H3z"/>',
+  folderopen: '<path d="M3 19V5h6l2 2h8v3M3 19l3-9h16l-3 9z"/>', trash: '<path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v6M14 11v6"/>', film: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16M3 9h4M3 15h4M17 9h4M17 15h4"/>',
+  monitor: '<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/>', eye: '<path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>',
+  eyeoff: '<path d="M3 3l18 18M10.6 5.1A9.7 9.7 0 0 1 12 5c6 0 10 7 10 7a17 17 0 0 1-3.2 3.9M6.2 6.2A17 17 0 0 0 2 12s4 7 10 7a9.6 9.6 0 0 0 4-.9"/>',
+  plus: '<path d="M12 5v14M5 12h14"/>', x: '<path d="M6 6l12 12M18 6L6 18"/>', play: '<path d="M7 4l13 8-13 8z"/>', pause: '<path d="M8 5v14M16 5v14"/>',
+  music: '<path d="M9 18V5l11-2v13"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="17.5" cy="16" r="2.5"/>', upload: '<path d="M12 16V4M6 10l6-6 6 6M4 20h16"/>',
+  refresh: '<path d="M20 12a8 8 0 1 1-2.5-5.8M20 4v5h-5"/>', spark: '<path d="M12 3l2.2 6.3L21 12l-6.8 2.7L12 21l-2.2-6.3L3 12l6.8-2.7z"/>',
+  alert: '<circle cx="12" cy="12" r="9"/><path d="M12 7v6M12 16.5v.5"/>', inbox: '<path d="M3 13l3-8h12l3 8v6H3zM3 13h5l1 3h6l1-3h5"/>', clip: '<rect x="6" y="3" width="12" height="18" rx="2"/><path d="M10 9l4 3-4 3z"/>',
+  edit: '<path d="M4 20h4L19 9l-4-4L4 16zM13.5 6.5l4 4"/>',
+  link: '<path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/>',
+};
+const ico = n => `<svg class="ico" viewBox="0 0 24 24" aria-hidden="true">${IC[n] || ''}</svg>`;
+const emptyHTML = (icon, title, text, cls = '') => `<div class="card empty ${cls}"><div class="ei"><svg viewBox="0 0 24 24" aria-hidden="true">${IC[icon] || IC.inbox}</svg></div><b>${esc(title)}</b><div>${esc(text)}</div></div>`;
 
-function toast(msg) {
+function toast(msg) {   // короткое информационное сообщение
   const t = $('#toast'); t.textContent = msg; t.classList.add('on');
   clearTimeout(toast._t); toast._t = setTimeout(() => t.classList.remove('on'), 2600);
 }
+/* Баннер ошибки: висит, пока его не закроют (или пока причина не пропадёт). key склеивает повторы. */
+function showError(msg, o = {}) {
+  const box = $('#errbar'), key = o.key || msg;
+  let it = [...box.children].find(x => x.dataset.ek === key);
+  if (it) { if (it._msg === msg) return; it._n = (it._n || 1) + 1; }
+  else {
+    it = document.createElement('div'); it.className = 'eitem'; it.dataset.ek = key; it.setAttribute('role', 'alert'); it._n = 1;
+    box.prepend(it);
+    while (box.children.length > 3) { const old = [...box.children].reverse().find(x => !x._fn && x.dataset.ek !== 'conn') || box.lastElementChild; old.remove(); }
+  }
+  it._fn = o.action && o.action.fn; it._msg = msg;
+  it.innerHTML = `<span class="ei2">${ico('alert')}</span><div class="et">${o.title ? `<b>${esc(o.title)}</b>` : ''}<span>${esc(msg)}</span>${it._n > 1 ? `<span class="cnt">×${it._n}</span>` : ''}</div>` +
+    (o.action ? `<button class="btn sm" data-eact>${esc(o.action.label)}</button>` : '') + `<button class="btn sm ghost" data-eclose title="Закрыть" aria-label="Закрыть">${ico('x')}</button>`;
+}
+function hideError(key) { const it = [...$('#errbar').children].find(x => x.dataset.ek === key); if (it) it.remove(); }
+const fail = msg => showError(msg);
+$('#errbar').addEventListener('click', e => {
+  const it = e.target.closest('.eitem'); if (!it) return;
+  if (e.target.closest('[data-eact]')) { const f = it._fn; it.remove(); if (f) f(); } else if (e.target.closest('[data-eclose]')) it.remove();
+});
+window.addEventListener('error', e => showError('Ошибка в интерфейсе: ' + (e.message || 'неизвестная'), { key: 'js:' + e.message }));
+window.addEventListener('unhandledrejection', e => { if (e.reason && e.reason.shown) return; showError('Что-то пошло не так: ' + ruErr(e.reason), { key: 'rej:' + ruErr(e.reason) }); });
 function modal(html) {
   return new Promise(resolve => {
     $('#modalBody').innerHTML = html; $('#modal').classList.add('on');
-    const inp = $('#modalBody textarea') || $('#modalBody input'); if (inp) setTimeout(() => inp.focus(), 30);
-    const done = v => { const ai = $('#tcAi'); if (ai) editTimecodes._ai = ai.checked; $('#modal').classList.remove('on'); resolve(v); };
+    const inp = $('#modalBody textarea') || $('#modalBody input'); setTimeout(() => (inp || $('#modalBody [data-m="no"]') || $('#modalBody button') || $('#modalBody')).focus(), 30);
+    const prev = document.activeElement;
+    const done = v => { const ai = $('#tcAi'); if (ai) editTimecodes._ai = ai.checked; $('#modal').classList.remove('on'); modal._cancel = null; if (prev && prev.focus && document.contains(prev)) prev.focus(); resolve(v); };
+    modal._cancel = () => done(null);
     $('#modalBody').onclick = e => {
       const b = e.target.closest('[data-m]'); if (!b) return;
       done(b.dataset.m === 'ok' ? (inp ? inp.value : true) : null);
     };
     $('#modalBody').onkeydown = e => {
-      if (e.key === 'Enter' && (e.target.tagName !== 'TEXTAREA' || e.ctrlKey)) done(inp ? inp.value : true);
+      if (e.key === 'Enter' && e.target.tagName !== 'BUTTON' && (e.target.tagName !== 'TEXTAREA' || e.ctrlKey)) done(inp ? inp.value : true);
       if (e.key === 'Escape') done(null);
     };
   });
 }
+$('#modal').addEventListener('keydown', e => {   // Tab не уходит за пределы окна
+  if (e.key !== 'Tab') return;
+  const f = $$('#modalBody button, #modalBody input, #modalBody textarea, #modalBody select, #modalBody [tabindex="0"]').filter(x => !x.disabled && x.offsetParent);
+  if (!f.length) return;
+  const a = document.activeElement;
+  if (e.shiftKey && a === f[0]) { e.preventDefault(); f[f.length - 1].focus(); } else if (!e.shiftKey && a === f[f.length - 1]) { e.preventDefault(); f[0].focus(); }
+});
+$('#modal').addEventListener('mousedown', e => { if (e.target.id === 'modal' && modal._cancel) modal._cancel(); });   // клик по фону
+document.addEventListener('keydown', e => { if (e.key === 'Escape' && $('#modal').classList.contains('on') && modal._cancel) modal._cancel(); });
 const confirmBox = (title, text, ok = 'Да') => modal(`<b style="font-size:16px">${esc(title)}</b><div class="mute">${esc(text)}</div>
   <div style="display:flex;gap:10px;justify-content:flex-end"><button class="btn" data-m="no">Отмена</button><button class="btn p" data-m="ok">${esc(ok)}</button></div>`);
 
@@ -77,7 +162,7 @@ async function ensureFont(name) {
 }
 async function logoUri(name) {
   const key = name || '';
-  if (!(key in S.logoUri)) { S.logoUri[key] = null; S.logoUri[key] = await api().logo_data(key); refreshPreviews(); }
+  if (!(key in S.logoUri)) { S.logoUri[key] = null; try { S.logoUri[key] = await api().logo_data(key); } catch (e) { S.logoUri[key] = ''; } refreshPreviews(); }
   return S.logoUri[key];
 }
 const ratio = name => (S.fonts.find(f => f.name === name) || {}).em_ratio || 0.82;
@@ -147,8 +232,10 @@ function refreshPreviews() {
 }
 function bigH() {
   const stage = $('#stage'); if (!stage) return 540;
-  const byW = (stage.clientWidth - 140 - 24 - 40) * 16 / 9;
-  return Math.round(Math.max(300, Math.min(stage.clientHeight - 40, byW, 660)));
+  const col = getComputedStyle(stage).flexDirection === 'column';   // узкое окно: подсказки под превью
+  const byW = (stage.clientWidth - (col ? 40 : 140 + 24 + 40)) * 16 / 9;
+  const byH = stage.clientHeight - (col ? 40 + 12 + ($('.tips', stage) ? $('.tips', stage).offsetHeight : 90) : 40);
+  return Math.round(Math.max(240, Math.min(byH, byW, 900)));
 }
 
 /* drag in the big preview */
@@ -187,8 +274,9 @@ document.addEventListener('keydown', e => {
 
 /* ------------------------------------------------------------------ navigation */
 function go(screen) {
+  if (S.screen === 'run' && screen !== 'run') renderRun._shown = false;
   S.screen = screen;
-  $$('.nav').forEach(n => n.classList.toggle('on', n.dataset.s === screen));
+  $$('.nav').forEach(n => { n.classList.toggle('on', n.dataset.s === screen); if (n.dataset.s === screen) n.setAttribute('aria-current', 'page'); else n.removeAttribute('aria-current'); });
   $$('.main').forEach(m => m.classList.toggle('on', m.id === 's-' + screen));
   ({ new: renderNew, style: renderStyle, run: renderRun, clips: loadClips, up: renderUp, tt: renderTT, settings: renderSettings })[screen]();
 }
@@ -202,20 +290,20 @@ function renderSys() {
     ? `<div class="t"><span><span class="dot"></span>${esc(g.name)}</span><span>${g.used.toFixed(1)}/${g.total.toFixed(0)} ГБ</span></div><div class="bar"><i style="width:${Math.round(g.used / g.total * 100)}%"></i></div>`
     : `<div class="t"><span><span class="dot off"></span>Видеокарта не найдена</span></div><div style="height:10px"></div>`) +
     `<div class="t"><span><span class="dot ${o.ok && has ? '' : 'off'}"></span>Ollama · ${esc(model)}</span><span>${!o.ok ? 'выкл' : has ? 'готов' : 'нет модели'}</span></div>` +
-    (S.upd && S.upd.available ? `<div class="upd" data-act="update">⟳ Есть обновление — обновить</div>`
+    (S.upd && S.upd.available ? `<div class="upd" data-act="update">${ico('refresh')}Есть обновление — обновить</div>`
       : S.upd && S.upd.version ? `<div class="t ver"><span>Версия ${esc(S.upd.version)}</span></div>` : '');
 }
 async function checkUpdate() {
   try {
     S.upd = await api().update_info(); renderSys();
     if (S.upd.just_updated && S.upd.just_updated.length) toast(`Программа обновилась · ${S.upd.just_updated.length} ${plural(S.upd.just_updated.length, 'файл', 'файла', 'файлов')}`);
-  } catch (e) { }
+  } catch (e) { console.warn('update_info', e); }
 }
 function renderBadges() {
   const jobs = S.prog.jobs, q = jobs.filter(j => j.status === 'queued').length;
   $('#bQueue').textContent = q && !S.prog.running ? q : '';
   const nrev = jobs.filter(j => j.status === 'review').length;
-  $('#bRun').textContent = nrev ? `${nrev} ${plural(nrev, 'ждёт', 'ждут', 'ждут')} проверки` : S.prog.running ? (S.prog.paused ? '❚❚' : jobs.filter(j => j.status === 'queued' || j.status === 'running').length) : '';
+  $('#bRun').textContent = nrev ? `${nrev} ${plural(nrev, 'ждёт', 'ждут', 'ждут')} проверки` : S.prog.running ? (S.prog.paused ? 'II' : jobs.filter(j => j.status === 'queued' || j.status === 'running').length) : '';
   $('#bClips').textContent = S.clips.length || '';
   const u = (S.prog.uploads.items || []).filter(x => x.status === 'queued' || x.status === 'running').length;
   $('#bUp').textContent = u || '';
@@ -241,7 +329,7 @@ function renderNew() {
       <div class="card" style="padding:16px 18px;flex:none">
         <div class="sec">Что искать</div>
         <div style="display:flex;gap:8px;flex-wrap:wrap" id="cats">${S.categories.map(c => `<span class="chip ${st.categories.includes(c.id) ? 'on' : ''}" data-cat="${c.id}">${esc(c.label)}</span>`).join('')}</div>
-        <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:18px;margin-top:14px">
+        <div class="tcols3">
           <div><div class="kv"><span>Клип от</span><b id="vMin">${st.clip_min} сек</b></div><input type="range" min="10" max="60" step="5" value="${st.clip_min}" data-num="clip_min"></div>
           <div><div class="kv"><span>Клип до</span><b id="vMax">${st.clip_max} сек</b></div><input type="range" min="20" max="180" step="5" value="${st.clip_max}" data-num="clip_max"></div>
           <div><div class="kv"><span>Клипов с серии</span><b id="vCnt">до ${st.max_clips}</b></div><input type="range" min="1" max="12" value="${st.max_clips}" data-num="max_clips"></div>
@@ -259,7 +347,7 @@ function renderNew() {
           <div><div class="mute">Слов на экране</div><b>${st.style.subs.words}</b></div>
         </div>
       </div>
-      <div class="row" style="margin-top:10px"><span>Музыка</span><div style="display:flex;gap:6px"><select data-set="music" style="min-width:0;max-width:190px"><option value="">Без музыки</option>${S.music.map(m => `<option ${m === st.music ? 'selected' : ''}>${esc(m)}</option>`).join('')}</select><button class="btn sm" data-act="pickmusic" title="Добавить свой трек">＋</button></div></div>
+      <div class="row" style="margin-top:10px"><span>Музыка</span><div style="display:flex;gap:6px"><select data-set="music" style="min-width:0;max-width:190px"><option value="">Без музыки</option>${S.music.map(m => `<option ${m === st.music ? 'selected' : ''}>${esc(m)}</option>`).join('')}</select><button class="btn sm" data-act="pickmusic" title="Добавить свой трек">${ico('plus')}</button></div></div>
       <div class="row" style="gap:12px"><span class="mute small" style="white-space:nowrap">Громкость</span><input type="range" min="-40" max="0" step="1" value="${st.music_volume}" data-num="music_volume"><span class="small" id="vVol" style="white-space:nowrap">${st.music_volume} дБ</span></div>
       <div class="row"><span>Вырезать тишину <span class="mute small">&gt; ${st.silence_gap} сек</span></span><div class="tg ${st.remove_silence ? 'on' : ''}" data-tg="remove_silence"></div></div>
       <div class="row"><span>Зеркалить кадр <span class="mute small">против копирайта</span></span><div class="tg ${st.mirror ? 'on' : ''}" data-tg="mirror"></div></div>
@@ -269,7 +357,7 @@ function renderNew() {
       <div class="row"><span>Цвет, зерно, виньетка</span><div class="tg ${st.filters ? 'on' : ''}" data-tg="filters"></div></div>
       <div class="row"><span>Проверять моменты перед монтажом <span class="mute small">поправить границы и названия</span></span><div class="tg ${st.review_moments ? 'on' : ''}" data-tg="review_moments"></div></div>
       <div class="row"><span>Нейросеть</span><select data-set="ollama_model" style="min-width:0;max-width:190px">${models.map(m => `<option value="${esc(m)}" ${m === st.ollama_model ? 'selected' : ''}>${esc(m)}${installed.length && !installed.includes(m) ? ' (не скачана)' : ''}</option>`).join('')}</select></div>
-      <div class="row"><span>Папка для клипов</span><span class="btn sm" data-act="outdir" title="${esc(st.out_dir)}" style="max-width:190px;overflow:hidden;text-overflow:ellipsis">📁 ${esc(st.out_dir.split(/[\\/]/).pop() || st.out_dir)}</span></div>
+      <div class="row"><span>Папка для клипов</span><span class="btn sm" data-act="outdir" title="${esc(st.out_dir)}" style="max-width:190px;overflow:hidden;text-overflow:ellipsis">${ico('folder')}${esc(st.out_dir.split(/[\\/]/).pop() || st.out_dir)}</span></div>
     </div>
   </div>`;
   renderQueue(); refreshPreviews();
@@ -286,15 +374,15 @@ function renderQueue() {
     <div class="ep"><div class="th" style="${j.thumb ? `background-image:url(${j.thumb})` : ''}"><b>${j.duration ? fmtT(j.duration) : '…'}</b></div>
       <div style="min-width:0"><b>${esc(epName(j))}</b><div class="mute small" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(j.path)} · ${fmtSize(j.size)}</div>
         <div class="epx">
-          <span class="chip ${j.subs_file ? 'on' : ''}" data-subs="${j.id}" title="${j.subs_file ? esc(j.subs_file) : 'Готовые .ass / .srt вместо распознавания речи'}">💬 ${j.subs_file ? esc(j.subs_file.split(/[\\/]/).pop()) : 'Свои субтитры'}${j.subs_file ? `<i data-nosubs="${j.id}" title="Убрать, распознать речь">×</i>` : ''}</span>
-          <span class="chip ${j.manual.length ? 'on' : ''}" data-tc="${j.id}" title="Свои моменты вместо выбора нейросетью">⏱ ${j.manual.length ? `Таймкоды: ${j.manual.length}` : 'Таймкоды вручную'}</span>
+          <span class="chip ${j.subs_file ? 'on' : ''}" data-subs="${j.id}" title="${j.subs_file ? esc(j.subs_file) : 'Готовые .ass / .srt вместо распознавания речи'}">${ico('chat')}${j.subs_file ? esc(j.subs_file.split(/[\\/]/).pop()) : 'Свои субтитры'}${j.subs_file ? `<i data-nosubs="${j.id}" title="Убрать, распознать речь">×</i>` : ''}</span>
+          <span class="chip ${j.manual.length ? 'on' : ''}" data-tc="${j.id}" title="Свои моменты вместо выбора нейросетью">${ico('clock')}${j.manual.length ? `Таймкоды: ${j.manual.length}` : 'Таймкоды вручную'}</span>
         </div></div>
       <span class="chip">${j.manual.length && !j.manual_plus_ai ? `${j.manual.length} ${plural(j.manual.length, 'клип', 'клипа', 'клипов')}` : j.manual.length ? `${j.manual.length} + до ${S.settings.max_clips} клипов` : `до ${S.settings.max_clips} клипов`}</span><span class="x" data-rm="${j.id}" title="Убрать">×</span></div>`).join('')
-    : `<div class="empty" style="padding:20px"><div>Очередь пустая. Добавь серии кнопкой или перетаскиванием.</div></div>`;
+    : emptyHTML('inbox', 'Очередь пустая', 'Добавь серии кнопкой или перетаскиванием.');
   const b = $('#startBtn');
   if (b) {
     b.disabled = !jobs.length;
-    b.textContent = S.prog.running ? (jobs.length ? `✦ Добавить ${jobs.length} в обработку` : 'Идёт обработка…') : jobs.length ? `✦ Нарезать ${jobs.length} ${plural(jobs.length, 'серию', 'серии', 'серий')}` : '✦ Нарезать';
+    b.innerHTML = S.prog.running ? (jobs.length ? `${ico('spark')}Добавить ${jobs.length} в обработку` : 'Идёт обработка…') : jobs.length ? `${ico('spark')}Нарезать ${jobs.length} ${plural(jobs.length, 'серию', 'серии', 'серий')}` : `${ico('spark')}Нарезать`;
   }
 }
 
@@ -313,7 +401,7 @@ async function editTimecodes(id) {
     text = v; plusAi = editTimecodes._ai;
     const r = await api().job_set_timecodes(id, text, plusAi);
     if (r && r.errors) { errors = r.errors; continue; }
-    if (r && r.error) { toast(r.error); return; }
+    if (r && r.error) { fail(r.error); return; }
     toast(r.count ? `${r.count} ${plural(r.count, 'момент', 'момента', 'моментов')} вручную${plusAi ? ' + нейросеть' : ''}` : 'Моменты выберет нейросеть');
     return;
   }
@@ -331,10 +419,10 @@ function renderStyle() {
     </div>
     <div class="stage" id="stage">
       <div id="bigPv"></div>
-      <div style="display:flex;flex-direction:column;gap:10px;font-size:12px;color:var(--mute);width:140px;flex:none">
+      <div class="tips">
         <div>Перетащи мышкой или двигай стрелками ←↑→↓ (Shift — шаг больше)</div>
         <div><span class="dot" style="background:var(--cyan);box-shadow:none"></span>липнет к центру</div>
-        <div><span class="dot" style="background:#ff7a7a;box-shadow:none"></span>тут площадка закрывает видео кнопками</div>
+        <div><span class="dot" style="background:var(--red);box-shadow:none"></span>тут площадка закрывает видео кнопками</div>
         <div class="seg" id="safeSeg"><span data-safe="tiktok">TikTok</span><span data-safe="shorts">Shorts</span><span data-safe="">Нет</span></div>
       </div>
     </div>
@@ -353,7 +441,7 @@ function renderPresets() {
 function renderLayers() {
   const box = $('#layers'); if (!box) return;
   const st = S.settings.style, icons = { subs: 'Аа', title: 'T', hook: '!', logo: '◆' };
-  box.innerHTML = Object.entries(LAYERS).map(([id, label]) => `<div class="lay ${S.layer === id ? 'on' : ''}" data-layer-pick="${id}"><i>${icons[id]}</i>${label}${id === 'title' ? ' <span class="mute small">от ИИ</span>' : id === 'hook' ? ' <span class="mute small">первые 2.5 с</span>' : ''}<span class="e ${st[id].visible ? '' : 'off'}" data-vis="${id}" title="Показать/скрыть">${st[id].visible ? '👁' : '⊘'}</span></div>`).join('');
+  box.innerHTML = Object.entries(LAYERS).map(([id, label]) => `<div class="lay ${S.layer === id ? 'on' : ''}" data-layer-pick="${id}"><i>${icons[id]}</i>${label}${id === 'title' ? ' <span class="mute small">от ИИ</span>' : id === 'hook' ? ' <span class="mute small">первые 2.5 с</span>' : ''}<span class="e ${st[id].visible ? '' : 'off'}" data-vis="${id}" title="Показать/скрыть">${ico(st[id].visible ? 'eye' : 'eyeoff')}</span></div>`).join('');
 }
 function renderFontList() {
   const box = $('#fontList'); if (!box) return;
@@ -361,15 +449,15 @@ function renderFontList() {
     $('#fontSec').textContent = 'Логотип';
     const cur = S.settings.style.logo.file;
     box.innerHTML = S.logos.map((l, i) => `<div class="font ${(cur || S.logos[0]) === l ? 'on' : ''}" data-logo="${esc(l)}"><span style="font-size:13px">${esc(l.replace(/\.png$/i, ''))}</span></div>`).join('') +
-      `<button class="btn" data-act="picklogo" style="width:100%;margin-top:4px">＋ Загрузить PNG</button><div class="hint" style="margin-top:6px">Лучше PNG с прозрачным фоном</div>`;
+      `<button class="btn" data-act="picklogo" style="width:100%;margin-top:4px">${ico('plus')}Загрузить PNG</button><div class="hint" style="margin-top:6px">Лучше PNG с прозрачным фоном</div>`;
     return;
   }
   $('#fontSec').textContent = 'Шрифт';
   const L = S.settings.style[S.layer];
   const sample = esc(caseText(S.layer === 'title' ? 'Годзё' : 'Ты ещё', L.case));
   box.innerHTML = S.fonts.map(f => { ensureFont(f.name); return `<div class="font ${f.name === L.font ? 'on' : ''}" data-font="${esc(f.name)}"><span style="font-family:'${esc(f.name)}'">${sample}</span><span class="mute small">${esc(f.name)}${f.cyrillic ? '' : ' · без кириллицы'}</span></div>`; }).join('') +
-    `<button class="btn" data-act="sysfonts" style="width:100%;margin-top:4px">🖥 Шрифты Windows</button>
-     <button class="btn" data-act="pickfont" style="width:100%;margin-top:6px">＋ Загрузить свой .ttf / .otf</button>
+    `<button class="btn" data-act="sysfonts" style="width:100%;margin-top:4px">${ico('monitor')}Шрифты Windows</button>
+     <button class="btn" data-act="pickfont" style="width:100%;margin-top:6px">${ico('plus')}Загрузить свой .ttf / .otf</button>
      <div class="hint" style="margin-top:6px">Шрифт вшивается в ролик сам — ставить его в Windows не нужно</div>`;
 }
 function slider(label, key, val, min, max, step, unit = '') {
@@ -405,19 +493,70 @@ function renderStyleSide() {
 }
 
 /* ------------------------------------------------------------------ RUN */
+/* Экран обработки собирается один раз; дальше обновляются только изменившиеся куски,
+   поэтому не сбрасываются прокрутка и выделение текста, а журнал дописывается, а не перерисовывается. */
+const setHTML = (el, html) => { if (el && el._h !== html) { el._h = html; el.innerHTML = html; } };
+function overallProgress(jobs) {
+  const act = jobs.filter(j => j.status !== 'cancelled');
+  const known = act.filter(j => j.duration).map(j => j.duration), avg = known.length ? known.reduce((a, b) => a + b, 0) / known.length : 1;
+  let sum = 0, w = 0, done = 0;
+  for (const j of act) {
+    const wt = j.duration || avg, fin = ['done', 'empty', 'error', 'skipped'].includes(j.status);
+    w += wt; sum += wt * (fin ? 1 : j.status === 'running' ? (j.percent || 0) : 0); if (fin) done++;
+  }
+  return { total: act.length, done, pct: w ? Math.round(sum / w * 100) : 0 };
+}
 function renderRun() {
   const box = $('#s-run'); if (S.screen !== 'run') return;
   if (reviewScreen()) return;
+  if (!renderRun._shown) { renderRun._shown = true; if (syncLog._stick !== false) requestAnimationFrame(scrollLog); }
+  if (!box._built) {
+    box._built = true; syncLog._seq = 0; syncLog._init = false;
+    box.innerHTML = `<div class="head" id="rHead"></div>
+      <div class="card total" id="rTotal" hidden><div class="t" id="rTotalT"></div><div class="bar"><i id="rTotalBar" style="width:0"></i></div></div>
+      <div class="card job" id="rJob" hidden>
+        <div style="display:flex;gap:14px;align-items:center"><div id="rJobHead" style="display:contents"></div><div id="rPct" style="font:800 28px 'Unbounded UI';color:var(--pink)"></div></div>
+        <div class="bar" style="height:8px;margin:14px 0 0"><i id="rBar" style="width:0"></i></div>
+        <div class="steps" id="rSteps"></div>
+      </div>
+      <div class="rgrid" id="rGrid">
+        <div class="card scroll" id="rMomCard" style="padding:16px 18px"><div class="sec">ИИ нашёл моменты</div><div id="rMoms"></div></div>
+        <div class="rcol">
+          <div class="card scroll" id="rQueue" style="padding:16px 18px;max-height:45%" hidden></div>
+          <div class="card empty" id="rEmpty" hidden></div>
+          ${logHTML()}
+        </div>
+      </div>`;
+  }
   const jobs = S.prog.jobs, cur = jobs.find(j => j.status === 'running') || [...jobs].reverse().find(j => j.started);
   const waiting = jobs.filter(j => j.status === 'queued');
-  const total = jobs.filter(j => j.status !== 'cancelled').length, idx = cur ? jobs.filter(j => j.status !== 'cancelled').indexOf(cur) + 1 : 0;
+  const live = jobs.filter(j => j.status !== 'cancelled'), total = live.length, idx = cur ? live.indexOf(cur) + 1 : 0;
   let sub = 'Пока ничего не обрабатывается';
   if (S.prog.running && cur) sub = `Серия ${idx} из ${total}` + (cur.eta ? ` · осталось около ${Math.max(1, Math.round((cur.eta + waiting.reduce((a, j) => a + (j.duration || 1400) * 0.35, 0)) / 60))} мин` : '');
   else if (cur) sub = { done: 'Готово', empty: 'ИИ не нашёл моментов', error: 'Ошибка', cancelled: 'Отменено', skipped: 'Серия пропущена' }[cur.status] || '';
-  const head = `<div class="head"><div><h1>Обработка</h1><div class="sub">${sub}${S.prog.paused ? ' · <span style="color:var(--amber)">пауза после текущего шага</span>' : ''}</div></div>
-    <div style="display:flex;gap:10px">${S.prog.running ? `${S.prog.paused ? '<button class="btn" data-act="resume">▶ Продолжить</button>' : '<button class="btn" data-act="pause">❚❚ Пауза</button>'}<button class="btn danger" data-act="cancel">✕ Отменить</button>` : `<button class="btn" data-act="clearjobs">Очистить список</button><button class="btn p" data-act="go-new">＋ Новая нарезка</button>`}</div></div>`;
-  if (!cur) { box.innerHTML = head + `<div class="card empty"><b>Очередь пуста</b><div>Добавь серии в «Новой нарезке» и нажми «Нарезать».</div></div>` + logHTML(); scrollLog(); return; }
+  setHTML($('#rHead'), `<div><h1>Обработка</h1><div class="sub">${sub}${S.prog.paused ? ' · <span style="color:var(--amber)">пауза после текущего шага</span>' : ''}</div></div>
+    <div style="display:flex;gap:10px;flex-wrap:wrap">${S.prog.running ? `${S.prog.paused ? `<button class="btn" data-act="resume">${ico('play')}Продолжить</button>` : `<button class="btn" data-act="pause">${ico('pause')}Пауза</button>`}<button class="btn danger" data-act="cancel">${ico('x')}Отменить</button>` : `<button class="btn" data-act="clearjobs">Очистить список</button><button class="btn p" data-act="go-new">${ico('plus')}Новая нарезка</button>`}</div>`);
+
+  // общий прогресс по всей очереди (для одной серии он совпал бы с прогрессом серии, поэтому от двух и больше)
+  const ov = overallProgress(jobs), showTotal = !!cur && ov.total > 1;
+  $('#rTotal').hidden = !showTotal;
+  if (showTotal) {
+    setHTML($('#rTotalT'), `<span>Вся очередь · готово <b>${ov.done} из ${ov.total}</b> ${plural(ov.total, 'серии', 'серий', 'серий')}</span><b>${ov.pct}%</b>`);
+    $('#rTotalBar').style.width = ov.pct + '%';
+  }
+
+  $('#rJob').hidden = !cur;
+  $('#rMomCard').hidden = !cur;
+  $('#rGrid').classList.toggle('solo', !cur);
+  $('#rEmpty').hidden = !!cur;
+  if (!cur) {
+    const e = $('#rEmpty'); setHTML(e, `<div class="ei"><svg viewBox="0 0 24 24" aria-hidden="true">${IC.inbox}</svg></div><b>Очередь пуста</b><div>Добавь серии в «Новой нарезке» и нажми «Нарезать».</div>`);
+    $('#rQueue').hidden = true; syncLog(); return;
+  }
   const pct = Math.round((cur.percent || 0) * 100);
+  setHTML($('#rJobHead'), `<div class="th" style="width:96px;${cur.thumb ? `background-image:url(${cur.thumb})` : ''}"><b>${cur.duration ? fmtT(cur.duration) : ''}</b></div>
+      <div style="flex:1;min-width:0"><b style="font-size:var(--fs-lg)">${esc(epName(cur))}</b><div class="mute small">${cur.status === 'error' ? `<span style="color:var(--red)">${esc(cur.error)}</span>` : esc(cur.file)}</div></div>`);
+  $('#rPct').textContent = pct + '%'; $('#rBar').style.width = pct + '%';
   const steps = STEPS.map((n, i) => {
     const state = cur.status === 'done' || i < cur.step ? 'done' : i === cur.step && cur.status === 'running' ? 'run' : '';
     let b = '', d = '';
@@ -426,40 +565,44 @@ function renderRun() {
     if (i === 2) { b = cur.moments.length ? `Клип ${Math.max(1, Math.min(cur.clip_index + 1, cur.moments.length))} из ${cur.moments.length}` : 'Ждёт'; d = `${cur.clips} готово`; }
     return `<div class="st ${state}"><div class="n">${state === 'done' ? '✓' : state === 'run' ? '●' : '○'} ${n}</div><b>${b}</b><div class="mute small">${d}</div>${state === 'run' ? `<div class="bar" style="margin:6px 0 0"><i style="width:${Math.round(cur.step_progress * 100)}%"></i></div>` : ''}</div>`;
   }).join('');
+  setHTML($('#rSteps'), steps);
   const moments = cur.moments.length ? cur.moments.map(m => `<div class="moment ${m.status === 'run' ? 'run' : ''}"><span class="time">${fmtT(m.start)}–${fmtT(m.end)}</span>
       <div style="min-width:0"><b>${esc(m.title)}</b><div class="mute small">${esc(catLabel(m.category))}${m.why ? ' · ' + esc(m.why) : ''}</div></div>
       ${m.status === 'done' ? '<span class="pill g">готов</span>' : m.status === 'run' ? `<span class="pill p">монтаж ${Math.round((m.progress || 0) * 100)}%</span>` : '<span class="pill m">в очереди</span>'}</div>`).join('')
     : `<div class="mute small">${cur.status === 'empty' ? 'ИИ прочитал серию и не нашёл подходящих моментов. Попробуй больше категорий или другую серию.' : cur.status === 'error' && cur.step === 1 ? `<span style="color:var(--red)">ИИ не сработал: ${esc(cur.error)}</span>` : 'Моменты появятся после расшифровки.'}</div>`;
-  box.innerHTML = head + `
-  <div class="card job">
-    <div style="display:flex;gap:14px;align-items:center"><div class="th" style="width:96px;${cur.thumb ? `background-image:url(${cur.thumb})` : ''}"><b>${cur.duration ? fmtT(cur.duration) : ''}</b></div>
-      <div style="flex:1;min-width:0"><b style="font-size:16px">${esc(epName(cur))}</b><div class="mute small">${cur.status === 'error' ? `<span style="color:var(--red)">${esc(cur.error)}</span>` : esc(cur.file)}</div></div>
-      <div style="font:800 28px 'Unbounded UI';color:var(--pink)">${pct}%</div></div>
-    <div class="bar" style="height:8px;margin:14px 0 0"><i style="width:${pct}%"></i></div>
-    <div class="steps">${steps}</div>
-  </div>
-  <div style="display:grid;grid-template-columns:1fr 1fr;gap:18px;flex:1;min-height:0">
-    <div class="card scroll" style="padding:16px 18px"><div class="sec">ИИ нашёл моменты</div>${moments}</div>
-    <div style="display:flex;flex-direction:column;gap:12px;min-height:0">
-      ${waiting.length ? `<div class="card scroll" style="padding:16px 18px;max-height:45%"><div class="sec">Дальше в очереди</div>${waiting.map(j => `<div class="ep" style="margin-bottom:8px"><div class="th" style="${j.thumb ? `background-image:url(${j.thumb})` : ''}"><b>${j.duration ? fmtT(j.duration) : ''}</b></div><div><b>${esc(epName(j))}</b><div class="mute small">ждёт</div></div><span></span><span class="x" data-rm="${j.id}">×</span></div>`).join('')}</div>` : ''}
-      ${logHTML()}
-    </div>
-  </div>`;
-  scrollLog();
+  setHTML($('#rMoms'), moments);
+  const q = $('#rQueue'); q.hidden = !waiting.length;
+  if (waiting.length) setHTML(q, `<div class="sec">Дальше в очереди</div>${waiting.map(j => `<div class="ep" style="margin-bottom:8px"><div class="th" style="${j.thumb ? `background-image:url(${j.thumb})` : ''}"><b>${j.duration ? fmtT(j.duration) : ''}</b></div><div><b>${esc(epName(j))}</b><div class="mute small">ждёт</div></div><span></span><span class="x" data-rm="${j.id}" title="Убрать">×</span></div>`).join('')}`);
+  syncLog();
 }
 function logHTML() {
-  return `<div class="log" id="log" style="flex:1"><div class="sec" style="margin-bottom:6px">Журнал</div>${S.log.slice(-200).map(l => {
-    const c = /error|ошибк|failed|traceback/i.test(l.text) ? 'err' : /found highlight|найден/i.test(l.text) ? 'ai' : /saved|complete|done|готов/i.test(l.text) ? 'ok' : '';
-    return `<div class="${c}"><span class="t">${l.t}</span>${esc(l.text)}</div>`;
-  }).join('')}</div>`;
+  return `<div class="log" id="log" style="flex:1"><div class="sec" style="margin-bottom:6px">Журнал</div><div id="logBody"></div></div>`;
 }
+/* дописывает только новые строки; прокручивает вниз, только если пользователь и так был внизу */
+function syncLog() {
+  const l = $('#log'), body = $('#logBody'); if (!l || !body) return;
+  const last = syncLog._seq || 0, fresh = S.log.filter(x => x.seq > last);
+  if (!fresh.length) return;
+  const atBottom = !syncLog._init || syncLog._stick !== false || l.scrollHeight - l.scrollTop - l.clientHeight < 28;
+  const frag = document.createDocumentFragment();
+  for (const x of fresh) {
+    const c = /error|ошибк|failed|traceback/i.test(x.text) ? 'err' : /found highlight|найден/i.test(x.text) ? 'ai' : /saved|complete|done|готов/i.test(x.text) ? 'ok' : '';
+    const d = document.createElement('div'); d.className = c; d.innerHTML = `<span class="t">${esc(x.t)}</span>${esc(x.text)}`; frag.appendChild(d);
+  }
+  body.appendChild(frag);
+  while (body.childElementCount > 200) body.firstElementChild.remove();
+  syncLog._seq = fresh[fresh.length - 1].seq; syncLog._init = true;
+  if (atBottom) l.scrollTop = l.scrollHeight;
+}
+document.addEventListener('scroll', e => { if (e.target && e.target.id === 'log') { const l = e.target; syncLog._stick = l.scrollHeight - l.scrollTop - l.clientHeight < 28; } }, true);
 function scrollLog() { const l = $('#log'); if (l) l.scrollTop = l.scrollHeight; }
 
 /* ------------------------------------------------------------------ CLIPS */
 async function loadClips() {
-  if (S.screen === 'clips' && !S.clips.length) $('#s-clips').innerHTML = `<div class="head"><div><h1>Готовые клипы</h1><div class="sub">Загружаю…</div></div></div>`;
-  const r = await api().clips();
-  S.clips = r.items; S.clipsDir = r.out_dir;
+  if (S.screen === 'clips' && !S.clips.length) $('#s-clips').innerHTML = `<div class="head"><div><h1>Готовые клипы</h1><div class="sub">Загружаю…</div></div></div><div class="scroll" style="flex:1"><div class="clips">${'<div class="sk clipsk"></div>'.repeat(8)}</div></div>`;
+  let r;
+  try { r = await api().clips(); } catch (e) { S.clipsFailed = true; if (S.screen === 'clips') renderClips(); return; }
+  S.clipsFailed = false; S.clips = r.items; S.clipsDir = r.out_dir;
   const files = new Set(S.clips.map(c => c.file)); S.clipSel.forEach(f => files.has(f) || S.clipSel.delete(f));
   renderBadges(); if (S.screen === 'clips') renderClips();
 }
@@ -474,16 +617,16 @@ function renderClips() {
     <div class="filters"><span class="${S.clipFilter === 'all' ? 'on' : ''}" data-cf="all">Все · ${S.clips.length}</span>${groups.length > 1 ? groups.map(g => `<span class="${S.clipFilter === g ? 'on' : ''}" data-cf="${esc(g)}">${esc(g)}</span>`).join('') : ''}</div></div>
   <div class="bulk"><b>${sel.length ? 'Выбрано ' + sel.length : 'Ничего не выбрано'}</b><span class="mute small">${sel.length ? '· ' + fmtT(selDur) : '· кликни по галочке на клипе'}</span><span style="flex:1"></span>
     <button class="btn sm" data-act="selall">${list.length && list.every(c => S.clipSel.has(c.file)) ? 'Снять все' : 'Выбрать все'}</button>
-    <button class="btn sm" data-act="openfolder">📂 Открыть папку</button>
-    <button class="btn sm danger" data-act="delclips" ${sel.length ? '' : 'disabled'}>🗑 Удалить</button>
-    <button class="btn sm" data-act="totiktok" ${sel.length ? '' : 'disabled'}>♪ В TikTok ${sel.length || ''}</button>
-    <button class="btn p sm" data-act="publish" ${sel.length ? '' : 'disabled'}>▲ YouTube ${sel.length || ''}</button></div>
+    <button class="btn sm" data-act="openfolder">${ico('folderopen')}Открыть папку</button>
+    <button class="btn sm danger" data-act="delclips" ${sel.length ? '' : 'disabled'}>${ico('trash')}Удалить</button>
+    <button class="btn sm" data-act="totiktok" ${sel.length ? '' : 'disabled'}>${ico('music')}В TikTok ${sel.length || ''}</button>
+    <button class="btn p sm" data-act="publish" ${sel.length ? '' : 'disabled'}>${ico('upload')}YouTube ${sel.length || ''}</button></div>
   ${list.length ? `<div class="scroll" style="flex:1"><div class="clips">${list.map(c => `
     <div class="clip ${S.clipSel.has(c.file) ? 'sel' : ''}" data-clip="${esc(c.file)}">
       <div class="ph" style="${c.thumb ? `background-image:url(${c.thumb})` : ''}"><i class="ck ${S.clipSel.has(c.file) ? 'on' : ''}" data-ck="${esc(c.file)}"></i><span class="dur">${fmtT(c.duration)}</span>
-        ${c.upload ? `<span class="upb pill ${c.upload === 'done' ? 'g' : c.upload === 'error' ? 'r' : 'p'}">${{ done: 'на YouTube', error: 'ошибка заливки', queued: 'в очереди', running: 'заливается' }[c.upload]}</span>` : ''}${c.tiktok ? `<span class="pill ${c.tiktok === 'done' ? 'g' : c.tiktok === 'error' ? 'r' : 'p'}" style="position:absolute;bottom:10px;right:10px;z-index:3">${{ done: 'в TikTok', error: 'TikTok: ошибка', queued: 'TikTok: очередь', running: 'TikTok…', download: 'TikTok…' }[c.tiktok]}</span>` : ''}<div class="play">▶</div></div>
-      <div class="info"><b title="${esc(c.why || '')}">${esc(c.title)}</b><span class="score">${stars(c.score)} ${esc(catLabel(c.category))}</span><span class="cacts"><i data-ctedit="${esc(c.file)}" title="Править название">✎</i>${c.start != null ? `<i data-rr="${esc(c.file)}" title="Перемонтировать">↻</i>` : ''}</span></div></div>`).join('')}</div></div>`
-    : `<div class="card empty"><b>Клипов пока нет</b><div>Готовые шортсы появятся здесь сразу после монтажа.</div></div>`}`;
+        ${c.upload ? `<span class="upb pill ${c.upload === 'done' ? 'g' : c.upload === 'error' ? 'r' : 'p'}">${{ done: 'на YouTube', error: 'ошибка заливки', queued: 'в очереди', running: 'заливается' }[c.upload]}</span>` : ''}${c.tiktok ? `<span class="pill ${c.tiktok === 'done' ? 'g' : c.tiktok === 'error' ? 'r' : 'p'}" style="position:absolute;bottom:10px;right:10px;z-index:3">${{ done: 'в TikTok', error: 'TikTok: ошибка', queued: 'TikTok: очередь', running: 'TikTok…', download: 'TikTok…' }[c.tiktok]}</span>` : ''}<div class="play">${ico('play')}</div></div>
+      <div class="info"><b title="${esc(c.why || '')}">${esc(c.title)}</b><span class="score">${stars(c.score)} ${esc(catLabel(c.category))}</span><span class="cacts"><button type="button" data-ctedit="${esc(c.file)}" title="Править название" aria-label="Править название">${ico('edit')}</button>${c.start != null ? `<button type="button" data-rr="${esc(c.file)}" title="Перемонтировать" aria-label="Перемонтировать">${ico('refresh')}</button>` : ''}</span></div></div>`).join('')}</div></div>`
+    : S.clipsFailed ? emptyHTML('alert', 'Не получилось загрузить клипы', 'Проверь папку для клипов в «Настройках» и открой раздел заново.') : emptyHTML('clip', 'Клипов пока нет', 'Готовые шортсы появятся здесь сразу после монтажа.')}`;
 }
 
 /* ------------------------------------------------------------------ UPLOAD */
@@ -496,16 +639,16 @@ function renderUp(force) {
       : it.status === 'error' ? `<span class="pill r" title="${esc(it.detail)}">ошибка</span>` : '<span class="pill m">в очереди</span>';
   $('#s-up').innerHTML = `
   <div class="head"><div><h1>Публикация</h1><div class="sub">Робот сам заливает клипы в YouTube Shorts по очереди</div></div>
-    <div style="display:flex;gap:10px"><button class="btn" data-act="clearup">Убрать опубликованные</button><button class="btn p" data-act="upstart" ${S.prog.uploads.running || !items.some(i => i.status === 'queued') ? 'disabled' : ''}>${S.prog.uploads.running ? 'Заливаю…' : '▲ Запустить очередь'}</button></div></div>
-  <div style="display:grid;grid-template-columns:1fr 400px;gap:18px;flex:1;min-height:0">
+    <div style="display:flex;gap:10px"><button class="btn" data-act="clearup">Убрать опубликованные</button><button class="btn p" data-act="upstart" ${S.prog.uploads.running || !items.some(i => i.status === 'queued') ? 'disabled' : ''}>${S.prog.uploads.running ? 'Заливаю…' : `${ico('upload')}Запустить очередь`}</button></div></div>
+  <div class="split">
     <div class="card scroll">
       <div class="up" style="padding:14px 16px"><span class="sec" style="margin:0">Название и описание</span><span class="sec" style="margin:0">Статус</span><span></span></div>
       ${items.length ? items.slice().reverse().map(it => `<div class="up">
         <div style="display:flex;flex-direction:column;gap:6px;min-width:0"><input class="inp" value="${esc(it.title)}" data-upf="title" data-id="${it.id}" ${it.status === 'running' || it.status === 'done' ? 'disabled' : ''} maxlength="100">
           <div class="mute small" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title="${esc(it.description)}">${esc(it.file)} · ${esc(it.description.split('\n')[0])}</div></div>
         <div>${pill(it)}</div>
-        <div style="display:flex;gap:6px;justify-content:flex-end">${it.status === 'error' ? `<button class="btn sm" data-retry="${it.id}" title="${esc(it.detail)}">↻</button>` : ''}${it.status !== 'running' ? `<button class="btn sm ghost" data-uprm="${it.id}" title="Убрать">×</button>` : ''}</div>
-      </div>`).join('') : `<div class="empty"><b>Очередь пустая</b><div>Отметь клипы в «Готовых клипах» и нажми «Опубликовать».</div></div>`}
+        <div style="display:flex;gap:6px;justify-content:flex-end">${it.status === 'error' ? `<button class="btn sm" data-retry="${it.id}" title="${esc(it.detail)}">${ico('refresh')}</button>` : ''}${it.status !== 'running' ? `<button class="btn sm ghost" data-uprm="${it.id}" title="Убрать">×</button>` : ''}</div>
+      </div>`).join('') : emptyHTML('upload', 'Очередь пустая', 'Отметь клипы в «Готовых клипах» и нажми «YouTube».', 'bare')}
     </div>
     <div style="display:flex;flex-direction:column;gap:14px;min-height:0">
       <div class="card" style="padding:18px"><div class="sec">Аккаунт YouTube</div>
@@ -525,13 +668,15 @@ function renderUp(force) {
 /* ------------------------------------------------------------------ TIKTOK */
 const TT_PRIV = { PUBLIC_TO_EVERYONE: 'Все', MUTUAL_FOLLOW_FRIENDS: 'Друзья', FOLLOWER_OF_CREATOR: 'Подписчики', SELF_ONLY: 'Только я' };
 async function loadTT(refresh) {
-  S.tt = await api().tt_account(!!refresh);
+  try { S.tt = await api().tt_account(!!refresh); } catch (e) { S.ttFailed = true; if (S.screen === 'tt') renderTT(true); return; }
+  S.ttFailed = false;
   S.ttKeys = S.ttKeys && !S.tt.keys;
   if (S.screen === 'tt') renderTT(true);
 }
 function renderTT(force) {
   if (S.screen !== 'tt') return;
-  if (!S.tt) { $('#s-tt').innerHTML = `<div class="head"><div><h1>TikTok</h1><div class="sub">Загружаю…</div></div></div>`; loadTT(); return; }
+  if (!S.tt && S.ttFailed) { $('#s-tt').innerHTML = `<div class="head"><div><h1>TikTok</h1><div class="sub">Не получилось загрузить данные аккаунта</div></div><button class="btn" data-act="ttrefresh">${ico('refresh')}Повторить</button></div>${emptyHTML('alert', 'Нет данных TikTok', 'Проверь интернет и нажми «Повторить».')}`; return; }
+  if (!S.tt) { $('#s-tt').innerHTML = `<div class="head"><div><h1>TikTok</h1><div class="sub">Загружаю…</div></div></div><div class="split"><div class="card scroll"><div class="sk rowsk"></div><div class="sk rowsk"></div><div class="sk rowsk"></div></div><div class="rcol"><div class="sk" style="height:110px"></div><div class="sk" style="height:200px"></div></div></div>`; loadTT(); return; }
   if (!force && S.ttFocus) return;
   const q = S.prog.tiktok || { items: [] }, items = q.items || [], a = S.tt, ts = S.settings.tiktok;
   const active = items.filter(i => ['queued', 'running', 'download'].includes(i.status)).length;
@@ -552,22 +697,22 @@ function renderTT(force) {
   $('#s-tt').innerHTML = `
   <div class="head"><div><h1>TikTok</h1><div class="sub">${esc(q.note || 'Видео заливаются в TikTok по очереди через официальный API')}</div></div>
     <div style="display:flex;gap:10px"><button class="btn" data-act="ttclear">Убрать готовые</button>
-      ${q.running ? '<button class="btn" data-act="ttstop">❚❚ Стоп после текущего</button>' : `<button class="btn p" data-act="ttstart" ${active && a.logged && (ts.mode !== 'post' || ts.privacy) ? '' : 'disabled'}>▲ Запустить очередь</button>`}</div></div>
-  <div style="display:grid;grid-template-columns:1fr 400px;gap:18px;flex:1;min-height:0">
+      ${q.running ? `<button class="btn" data-act="ttstop">${ico('pause')}Стоп после текущего</button>` : `<button class="btn p" data-act="ttstart" ${active && a.logged && (ts.mode !== 'post' || ts.privacy) ? '' : 'disabled'}>${ico('upload')}Запустить очередь</button>`}</div></div>
+  <div class="split">
     <div class="card scroll">
       <div class="up" style="padding:14px 16px"><span class="sec" style="margin:0">Подпись</span><span class="sec" style="margin:0">Статус</span><span></span></div>
       ${items.length ? items.map(it => `<div class="up">
         <div style="display:flex;flex-direction:column;gap:6px;min-width:0"><textarea rows="2" data-ttf="caption" data-id="${it.id}" ${['running', 'download', 'done'].includes(it.status) ? 'disabled' : ''} maxlength="2200">${esc(it.caption)}</textarea>
-          <div class="mute small" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title="${esc(it.path)}">${esc(src[it.source] || '')} · ${esc(it.file)}${it.status === 'error' ? ' · <span style="color:#ff7a7a">' + esc(it.detail) + '</span>' : ''}</div>
+          <div class="mute small" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title="${esc(it.path)}">${esc(src[it.source] || '')} · ${esc(it.file)}${it.status === 'error' ? ' · <span style="color:var(--red)">' + esc(it.detail) + '</span>' : ''}</div>
           ${it.status === 'running' ? `<div class="bar"><i style="width:${Math.round((it.progress || 0) * 100)}%"></i></div>` : ''}</div>
         <div>${pill(it)}</div>
-        <div style="display:flex;gap:6px;justify-content:flex-end">${it.status === 'error' ? `<button class="btn sm" data-ttretry="${it.id}" title="${esc(it.detail)}">↻</button>` : ''}${!['running', 'download'].includes(it.status) ? `<button class="btn sm ghost" data-ttrm="${it.id}" title="Убрать">×</button>` : ''}</div>
-      </div>`).join('') : `<div class="empty"><b>Очередь пустая</b><div>Добавь папку, ссылку на Google Диск или отметь клипы в «Готовых клипах» → «В TikTok».</div></div>`}
+        <div style="display:flex;gap:6px;justify-content:flex-end">${it.status === 'error' ? `<button class="btn sm" data-ttretry="${it.id}" title="${esc(it.detail)}">${ico('refresh')}</button>` : ''}${!['running', 'download'].includes(it.status) ? `<button class="btn sm ghost" data-ttrm="${it.id}" title="Убрать">×</button>` : ''}</div>
+      </div>`).join('') : emptyHTML('music', 'Очередь пустая', 'Добавь папку, ссылку на Google Диск или отметь клипы в «Готовых клипах» → «В TikTok».', 'bare')}
     </div>
     <div class="scroll" style="display:flex;flex-direction:column;gap:14px;min-height:0">
       <div class="card" style="padding:18px"><div class="sec">Аккаунт TikTok</div>${acc}</div>
       <div class="card" style="padding:18px;display:flex;flex-direction:column;gap:10px"><div class="sec">Добавить видео</div>
-        <div style="display:flex;gap:8px"><button class="btn sm" data-act="ttfolder" style="flex:1">📂 Папка</button><button class="btn sm" data-act="ttfiles" style="flex:1">🎞 Файлы</button><button class="btn sm" data-act="goclips" style="flex:1">Готовые клипы</button></div>
+        <div style="display:flex;gap:8px"><button class="btn sm" data-act="ttfolder" style="flex:1">${ico('folderopen')}Папка</button><button class="btn sm" data-act="ttfiles" style="flex:1">${ico('film')}Файлы</button><button class="btn sm" data-act="goclips" style="flex:1">Готовые клипы</button></div>
         <div class="kv" style="margin-top:4px"><span>Ссылка на папку Google Диска</span></div>
         <div style="display:flex;gap:8px"><input class="inp" id="ttGd" placeholder="https://drive.google.com/drive/folders/…"><button class="btn p sm" data-act="ttgdrive">Залить</button></div>
         <div class="hint">Папка должна быть открыта «всем, у кого есть ссылка». Видео пойдут по порядку имён: 01, 02, 03…</div></div>
@@ -576,7 +721,7 @@ function renderTT(force) {
         <div class="hint">${ts.mode === 'draft' ? 'Видео придёт в TikTok на телефоне (входящие), там добавишь звук и опубликуешь. TikTok держит не больше 5 неопубликованных черновиков за сутки.' : 'Пока TikTok не проверил приложение, можно только «Только я» и только с приватного аккаунта. Около 15 постов в день.'}</div>
         ${ts.mode === 'post' ? `<div class="kv"><span>Кто увидит</span></div>
           <div class="seg" style="flex-wrap:wrap">${(opts.length ? opts : ['SELF_ONLY']).map(o => `<span class="${ts.privacy === o ? 'on' : ''}" data-ttpriv="${o}">${TT_PRIV[o] || o}</span>`).join('')}</div>
-          ${ts.privacy ? '' : '<div class="hint" style="color:#ff7a7a">Выбери, кто увидит видео</div>'}
+          ${ts.privacy ? '' : '<div class="hint" style="color:var(--red)">Выбери, кто увидит видео</div>'}
           <div class="row"><span>Комментарии</span><i class="tg ${ts.allow_comments && !a.comment_disabled ? 'on' : ''}" data-act="ttcomments"></i></div>
           <div class="hint">Публикуя, ты соглашаешься с <span class="var" data-link="https://www.tiktok.com/legal/page/global/music-usage-confirmation/en">Music Usage Confirmation</span> TikTok.</div>` : ''}
         <div class="kv" style="margin-top:4px"><span>Подпись для новых видео</span></div><textarea rows="3" data-tttpl="caption_tpl">${esc(ts.caption_tpl)}</textarea>
@@ -589,7 +734,7 @@ function renderTT(force) {
 async function ttAction(a) {
   if (a === 'ttkeys') {
     const k = $('#ttKey').value.trim(), s = $('#ttSecret').value.trim();
-    const r = await api().tt_save_keys(k, s); if (r.error) return toast(r.error);
+    const r = await api().tt_save_keys(k, s); if (r.error) return fail(r.error);
     S.tt = r; S.ttKeys = false; renderTT(true); toast('Ключи сохранены, теперь войди'); return true;
   }
   if (a === 'ttkeysedit') { S.ttKeys = true; renderTT(true); return true; }
@@ -597,7 +742,7 @@ async function ttAction(a) {
   if (a === 'ttrefresh') { await loadTT(true); return true; }
   if (a === 'ttlogin') {
     toast('Открываю браузер: войди в TikTok и разреши доступ');
-    const r = await api().tt_login(); if (r.error) toast(r.error); else toast('TikTok подключён');
+    const r = await api().tt_login(); if (r.error) fail(r.error); else toast('TikTok подключён');
     S.tt = r.error ? await api().tt_account(true) : r; renderTT(true); poll(); return true;
   }
   if (a === 'ttfolder' || a === 'ttfiles') {
@@ -608,7 +753,7 @@ async function ttAction(a) {
   if (a === 'goclips') { go('clips'); return true; }
   if (a === 'ttgdrive') {
     const url = $('#ttGd').value.trim(); if (!url) return toast('Вставь ссылку');
-    const r = await api().tt_add_gdrive(url); toast(r.error || 'Читаю Google Диск…'); return true;
+    const r = await api().tt_add_gdrive(url); if (r.error) fail(r.error); else toast('Читаю Google Диск…'); return true;
   }
   if (a === 'ttstart') { await api().tt_start(); await poll(); return true; }
   if (a === 'ttstop') { await api().tt_stop(); toast('Остановлю после текущего видео'); return true; }
@@ -628,12 +773,12 @@ function renderSettings() {
   const st = S.settings, o = (S.system && S.system.ollama) || {}, g = S.system && S.system.gpu;
   $('#s-settings').innerHTML = `
   <div class="head"><div><h1>Настройки</h1><div class="sub">Всё сохраняется само</div></div></div>
-  <div style="display:grid;grid-template-columns:1fr 1fr;gap:18px;align-items:start">
+  <div class="scroll" style="flex:1"><div class="setgrid">
     <div class="card" style="padding:18px 20px"><div class="sec">Файлы</div>
-      <div class="row"><span>Папка для клипов</span><button class="btn sm" data-act="outdir" style="max-width:320px;overflow:hidden;text-overflow:ellipsis">📁 ${esc(st.out_dir)}</button></div>
-      <div class="row"><span>Своя музыка</span><button class="btn sm" data-act="pickmusic">＋ Добавить трек</button></div>
-      <div class="row"><span>Свой логотип</span><button class="btn sm" data-act="picklogo">＋ Загрузить PNG</button></div>
-      <div class="row"><span>Свой шрифт</span><button class="btn sm" data-act="pickfont">＋ .ttf / .otf</button></div>
+      <div class="row"><span>Папка для клипов</span><button class="btn sm" data-act="outdir" style="max-width:320px;overflow:hidden;text-overflow:ellipsis">${ico('folder')}${esc(st.out_dir)}</button></div>
+      <div class="row"><span>Своя музыка</span><button class="btn sm" data-act="pickmusic">${ico('plus')}Добавить трек</button></div>
+      <div class="row"><span>Свой логотип</span><button class="btn sm" data-act="picklogo">${ico('plus')}Загрузить PNG</button></div>
+      <div class="row"><span>Свой шрифт</span><button class="btn sm" data-act="pickfont">${ico('plus')}.ttf / .otf</button></div>
     </div>
     <div class="card" style="padding:18px 20px"><div class="sec">Нейросети</div>
       <div class="row"><span>Видеокарта</span><span class="${g ? '' : 'mute'}">${g ? esc(g.name) + ` · ${g.total.toFixed(0)} ГБ` : 'не найдена (будет медленно на процессоре)'}</span></div>
@@ -646,7 +791,7 @@ function renderSettings() {
       <div class="row"><span>Порог тишины</span><div style="display:flex;gap:10px;align-items:center;width:200px"><input type="range" min="0.8" max="5" step="0.1" value="${st.silence_gap}" data-num="silence_gap"><b id="vGap" class="small" style="width:46px">${st.silence_gap} с</b></div></div>
     </div>
   </div>
-  <div class="hint">Модель для ИИ выбирается в «Новой нарезке». По умолчанию это <code>qwen-uncensored</code> (Qwen 27B): она занимает видеокарту и оперативную память целиком и думает над серией несколько минут. Если выбранной модели нет в Ollama, берётся лучшая из установленных (в журнале будет написано, какая). Скачать такую же Qwen 27B из библиотеки Ollama: <code>ollama pull qwen3.5:27b</code> в командной строке; полегче: <code>ollama pull qwen2.5:14b</code>.</div>`;
+  <div class="hint" style="margin-top:16px">Модель для ИИ выбирается в «Новой нарезке». По умолчанию это <code>qwen-uncensored</code> (Qwen 27B): она занимает видеокарту и оперативную память целиком и думает над серией несколько минут. Если выбранной модели нет в Ollama, берётся лучшая из установленных (в журнале будет написано, какая). Скачать такую же Qwen 27B из библиотеки Ollama: <code>ollama pull qwen3.5:27b</code> в командной строке; полегче: <code>ollama pull qwen2.5:14b</code>.</div></div>`;
 }
 
 /* ------------------------------------------------------------------ events */
@@ -671,7 +816,7 @@ document.addEventListener('click', async e => {
   if (a === 'picklogo') { const r = await api().pick_logo(); if (r) { S.logos = r.logos; setStyle('logo', 'file', r.name); renderFontList(); toast('Логотип добавлен'); } return; }
   if (a === 'pickfont') {
     const r = await api().pick_font(); if (!r) return;
-    if (r.error) return toast(r.error);
+    if (r.error) return fail(r.error);
     S.fonts = r.fonts; if (S.layer === 'logo') S.layer = 'subs';
     setStyle(S.layer, 'font', r.name); renderFontList(); toast(`Шрифт «${r.name}» добавлен`); return;
   }
@@ -681,7 +826,7 @@ document.addEventListener('click', async e => {
       <div style="display:flex;gap:10px;justify-content:flex-end"><button class="btn" data-m="no">Отмена</button><button class="btn p" data-m="ok">Сохранить</button></div>`);
     if (!name || !name.trim()) return;
     const r = await api().save_preset(name.trim(), S.settings.style);
-    if (r.error) return toast(r.error);
+    if (r.error) return fail(r.error);
     S.presets = r.presets; S.settings.preset = name.trim(); save(); renderPresets(); toast('Пресет сохранён'); return;
   }
   if (a === 'selall') { const list = S.clips.filter(c => S.clipFilter === 'all' || clipGroup(c) === S.clipFilter); const all = list.every(c => S.clipSel.has(c.file)); list.forEach(c => all ? S.clipSel.delete(c.file) : S.clipSel.add(c.file)); return renderClips(); }
@@ -691,10 +836,10 @@ document.addEventListener('click', async e => {
     if (!S.channel) toast('Сначала войди в YouTube — кнопка справа');
     await api().upload_enqueue([...S.clipSel], !!S.channel); S.clipSel.clear(); await poll(); go('up'); return;
   }
-  if (a === 'ytlogin') { toast('Открываю Chrome — войди в YouTube Studio'); const r = await api().yt_login(); if (r.channel) { S.channel = r.channel; renderUp(true); toast('Вход выполнен'); } else toast(r.error || 'Не вышло'); return; }
+  if (a === 'ytlogin') { toast('Открываю Chrome — войди в YouTube Studio'); const r = await api().yt_login(); if (r.channel) { S.channel = r.channel; renderUp(true); toast('Вход выполнен'); } else fail(r.error || 'Не получилось войти в YouTube'); return; }
   if (a === 'update') {
     if (!(await confirmBox('Обновить программу?', 'Окно закроется, скачается новая версия и программа откроется снова.', 'Обновить'))) return;
-    const r = await api().update_now(); if (r && r.error) toast(r.error); return;
+    const r = await api().update_now(); if (r && r.error) fail(r.error); return;
   }
   if (a === 'upstart') { await api().upload_start(); return poll(); }
   if (a === 'clearup') { await api().upload_clear_done(); return poll(); }
@@ -704,7 +849,7 @@ document.addEventListener('click', async e => {
   if ((el = t.closest('[data-nosubs]'))) { await api().job_clear_subs(el.dataset.nosubs); lastJobsSig = ''; return poll(); }
   if ((el = t.closest('[data-subs]'))) {
     const r = await api().job_pick_subs(el.dataset.subs);
-    if (r && r.error) toast(r.error); else if (r) toast(`Субтитры: ${r.file} · ${r.words} слов`);
+    if (r && r.error) fail(r.error); else if (r) toast(`Субтитры: ${r.file} · ${r.words} слов`);
     lastJobsSig = ''; return poll();
   }
   if ((el = t.closest('[data-tc]'))) { await editTimecodes(el.dataset.tc); lastJobsSig = ''; return poll(); }
@@ -754,7 +899,8 @@ async function openSystemFonts() {
     <div class="scroll" id="sfList" style="max-height:52vh;display:flex;flex-direction:column;gap:6px"><div class="mute">Ищу шрифты…</div></div>
     <div class="hint">Выбранный шрифт скопируется в программу и будет вшиваться в ролики.</div>`;
   $('#modal').classList.add('on');
-  const close = () => { $('#modal').classList.remove('on'); body.style.width = ''; body.onclick = null; };
+  const close = () => { $('#modal').classList.remove('on'); body.style.width = ''; body.onclick = null; modal._cancel = null; };
+  modal._cancel = close;
   let fonts = [];
   const draw = () => {
     const q = $('#sfSearch').value.trim().toLowerCase();
@@ -768,7 +914,7 @@ async function openSystemFonts() {
     const el = e.target.closest('[data-sf]'); if (!el) return;
     el.style.opacity = .5;
     const r = await api().add_system_font(el.dataset.sf);
-    if (r.error) { el.style.opacity = 1; return toast(r.error); }
+    if (r.error) { el.style.opacity = 1; return fail(r.error); }
     close();
     S.fonts = r.fonts; if (S.layer === 'logo') S.layer = 'subs';
     S.loadedFonts.delete(r.name);
@@ -823,18 +969,70 @@ document.addEventListener('change', e => {
   if (t.dataset.ttf) { api().tt_update(t.dataset.id, { [t.dataset.ttf]: t.value }); }
   if (t.hasAttribute('data-ttpause')) { S.settings.tiktok.pause = +t.value; save(); }
 });
-document.addEventListener('focusin', e => { if (e.target.closest('#s-up')) S.upFocus = true; if (e.target.closest('#s-tt')) S.ttFocus = true; });
+const isField = e => /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName);
+document.addEventListener('focusin', e => { if (!isField(e)) return; if (e.target.closest('#s-up')) S.upFocus = true; if (e.target.closest('#s-tt')) S.ttFocus = true; });
 document.addEventListener('focusout', e => { if (e.target.closest('#s-up')) { S.upFocus = false; } if (e.target.closest('#s-tt')) { S.ttFocus = false; } });
 window.addEventListener('resize', () => { if (S.screen === 'style') refreshPreviews(); });
 // let Python receive dropped files anywhere in the window
 document.addEventListener('dragover', e => e.preventDefault());
 document.addEventListener('drop', e => { e.preventDefault(); setTimeout(poll, 400); setTimeout(poll, 1500); });
 
+/* ------------------------------------------------------------------ a11y
+   Элементы-«кнопки» из div/span/i получают role, tabindex и aria-* автоматически после любой перерисовки,
+   Enter/Пробел их нажимает, а фокус после перерисовки возвращается на тот же элемент. */
+const A11Y_CLICK = ['act', 'cat', 'subs', 'nosubs', 'tc', 'rm', 'tg', 'stytg', 'vis', 'vis2', 'layer-pick', 'font', 'logo', 'pos', 'styseg', 'safe', 'ck', 'clip', 'cf', 'link', 'preset', 'delpreset',
+  'ttmode', 'ttpriv', 'ttvar', 'var', 'retry', 'uprm', 'ttretry', 'ttrm', 'sf', 'sf-close'].map(k => `[data-${k}]`).join(',');
+const A11Y_PRESSED = '.chip[data-cat],.seg span,.lay,.font,.filters span,.pos9 i';
+const A11Y_NATIVE = /^(BUTTON|INPUT|SELECT|TEXTAREA|A)$/;
+function enhanceA11y() {
+  for (const el of $$(A11Y_CLICK)) {
+    if (A11Y_NATIVE.test(el.tagName)) continue;
+    const sw = el.classList.contains('tg'), cb = el.classList.contains('ck');
+    if (!el.hasAttribute('role')) el.setAttribute('role', sw ? 'switch' : cb ? 'checkbox' : 'button');
+    if (!el.hasAttribute('tabindex')) el.tabIndex = 0;
+    if (sw || cb) el.setAttribute('aria-checked', el.classList.contains('on'));
+    else if (el.matches(A11Y_PRESSED)) el.setAttribute('aria-pressed', el.classList.contains('on'));
+    if (!el.hasAttribute('aria-label') && !el.textContent.trim() && el.title) el.setAttribute('aria-label', el.title);
+    if (el.matches('.x') && !el.hasAttribute('aria-label')) el.setAttribute('aria-label', el.title || 'Убрать');
+  }
+  for (const el of $$('.tg, .row select, .row input[type=range], .row input[type=color], .kv + input[type=range], input[type=color][data-stycolor]')) {   // имя берётся из подписи строки
+    if (el.hasAttribute('aria-label') || el.hasAttribute('aria-labelledby')) continue;
+    const row = el.closest('.row'), kv = el.previousElementSibling && el.previousElementSibling.classList.contains('kv') ? el.previousElementSibling : null;
+    const lab = kv ? kv.firstElementChild : row && row.firstElementChild;
+    if (!lab || lab === el || lab.contains(el)) continue;
+    const own = [...lab.childNodes].filter(n => n.nodeType === 3).map(n => n.textContent).join('').trim();
+    const txt = own || lab.textContent.replace(/\s+/g, ' ').trim();
+    if (txt) el.setAttribute('aria-label', txt);
+  }
+  for (const el of $$('.tg:not([role])')) { el.setAttribute('role', 'switch'); el.tabIndex = 0; el.setAttribute('aria-checked', el.classList.contains('on')); }
+}
+let a11yQ = 0;
+new MutationObserver(() => { if (!a11yQ) a11yQ = requestAnimationFrame(() => { a11yQ = 0; enhanceA11y(); }); })
+  .observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['class'] });
+document.addEventListener('keydown', e => {
+  const el = e.target;
+  if ((e.key !== 'Enter' && e.key !== ' ') || e.target !== document.activeElement || !el.getAttribute || !['button', 'switch', 'checkbox'].includes(el.getAttribute('role')) || A11Y_NATIVE.test(el.tagName)) return;
+  e.preventDefault();
+  const at = [...el.attributes].filter(a => a.name.startsWith('data-')), box = el.closest('main,#modalBody');
+  el.click();
+  if (at.length && box) setTimeout(() => {   // после перерисовки вернуть фокус на «тот же» элемент
+    if (document.activeElement && document.activeElement !== document.body) return;
+    const again = [...box.querySelectorAll(`[${at[0].name}]`)].find(x => at.every(a => x.getAttribute(a.name) === a.value)) || null;
+    const target = again && again.isConnected ? again : null; if (target) target.focus();
+  }, 120);
+});
+
 /* ------------------------------------------------------------------ polling */
 let lastJobsSig = '', lastUpSig = '', lastTTSig = '', lastTTStat = '';
 async function poll() {
   try {
-    const p = await api().progress(S.logSeq);
+    let p;
+    try { p = await api().progress(S.logSeq); } catch (e) {
+      console.warn(e);
+      if (++pollFails >= 3) showError('Потеряна связь с программой. Пробую переподключиться…', { key: 'conn', title: 'Нет связи' });
+      return;
+    }
+    pollFails = 0; hideError('conn'); hideError('render');
     S.prog = p;
     extraWatch(p);
     if (p.log.length) { S.log.push(...p.log); S.log = S.log.slice(-300); S.logSeq = p.log[p.log.length - 1].seq; }
@@ -852,9 +1050,22 @@ async function poll() {
     if (tstat !== lastTTStat && lastTTStat && S.screen === 'clips' && S.clips.length) loadClips();
     lastTTSig = tsig; lastTTStat = tstat;
     renderBadges();
-  } catch (e) { console.warn(e); }
+    reportJobErrors(p);
+  } catch (e) { console.warn(e); showError('Ошибка при обновлении экрана: ' + ruErr(e), { key: 'render' }); }
 }
-async function pollSys() { try { S.system = await api().system(); renderSys(); } catch (e) { } }
+let pollFails = 0, errSeeded = false; const errSeen = new Set();
+/* новые ошибки серий / заливок попадают в баннер один раз; то, что было до запуска, молча запоминаем */
+function reportJobErrors(p) {
+  const found = [
+    ...p.jobs.filter(j => j.status === 'error').map(j => ['j' + j.id, `Серия «${epName(j)}» не обработана: ${j.error || 'неизвестная ошибка'}`]),
+    ...(p.uploads.items || []).filter(i => i.status === 'error').map(i => ['u' + i.id, `Не удалось залить на YouTube «${i.title}»: ${i.detail || 'неизвестная ошибка'}`]),
+    ...((p.tiktok || {}).items || []).filter(i => i.status === 'error').map(i => ['t' + i.id, `Не удалось залить в TikTok «${i.file}»: ${i.detail || 'неизвестная ошибка'}`]),
+  ];
+  const now = new Set(found.map(f => f[0])); for (const k of [...errSeen]) if (!now.has(k)) errSeen.delete(k);   // ошибка ушла (повтор) — можно показать снова
+  for (const [k, m] of found) if (!errSeen.has(k)) { errSeen.add(k); if (errSeeded) showError(m, { key: k }); }
+  errSeeded = true;
+}
+async function pollSys() { try { S.system = await api().system(); renderSys(); } catch (e) { console.warn('system', e); } }
 
 // ---- background music of the window (Assets/AppMusic), on/off button in the sidebar
 let appAudio = null;
@@ -895,9 +1106,14 @@ async function initAppMusic() {
 }
 
 async function boot() {
-  const d = await api().init();
+  let d;
+  try { d = await api().init(); } catch (e) {
+    showError(ruErr(e), { key: 'boot', title: 'Программа не запустилась', action: { label: 'Повторить', fn: boot } });
+    return;
+  }
+  hideError('boot');
   Object.assign(S, { settings: d.settings, presets: d.presets, builtin: d.builtin_presets, fonts: d.fonts, logos: d.logos, music: d.music, categories: d.categories, channel: d.channel });
-  logoUri(S.settings.style.logo.file).then(u => { if (u) $('#sideLogo').src = u; });
+  logoUri(S.settings.style.logo.file).then(u => { if (u) $('#sideLogo').src = u; }).catch(() => { });
   initAppMusic();
   await Promise.all([poll(), pollSys()]);
   go('new');
@@ -938,7 +1154,7 @@ function reviewWatch(p) {
   const j = p.jobs.find(x => x.status === 'review' && x.review && x.id !== S.rvDone);
   if (!j) { if (S.rv) { S.rv = null; if (S.screen === 'run') renderRun(); } return; }
   if (!S.rv || S.rv.job !== j.id) {
-    S.rv = { job: j.id, dur: j.duration || 0, busy: false, frames: {},
+    S.rv = { job: j.id, dur: j.duration || 0, busy: false, frames: {}, found: j.review.moments.length,
       moments: j.review.moments.map(m => Object.assign({}, m, { include: true, _k: ++RV_KEEP.seq })) };
     toast('Проверь моменты: серия ждёт тебя во вкладке «Обработка»');
     if (S.screen === 'new' || S.screen === 'run') go('run');
@@ -947,35 +1163,42 @@ function reviewWatch(p) {
 function reviewScreen() {
   const j = S.rv && S.prog.jobs.find(x => x.id === S.rv.job && x.status === 'review'); if (!j) return false;
   if (!$('#rvRoot')) mountReview(j);
+  rvHead(j);   // обновляется только подпись: поля, фокус и прокрутка списка не трогаются
   return true;
 }
+function rvHead(j) {
+  const more = S.prog.jobs.filter(x => x.status === 'review').length > 1;
+  setHTML($('#rvSub'), `${esc(epName(j))} · ИИ нашёл ${S.rv.found} ${plural(S.rv.found, 'момент', 'момента', 'моментов')}. Поправь границы и названия, сними лишнее${more ? ' · другие серии тоже ждут проверки' : ''}`);
+}
 function mountReview(j) {
-  $('#s-run').innerHTML = `<div id="rvRoot" class="rvroot">
-    <div class="head"><div><h1>Проверка моментов</h1><div class="sub">${esc(epName(j))} · ИИ нашёл ${S.rv.moments.length} ${plural(S.rv.moments.length, 'момент', 'момента', 'моментов')}. Поправь границы и названия, сними лишнее${S.prog.jobs.filter(x => x.status === 'review').length > 1 ? ' · другие серии тоже ждут проверки' : ''}</div></div>
-      <div style="display:flex;gap:10px"><button class="btn danger" data-act="cancel">✕ Отменить</button></div></div>
+  const box = $('#s-run'); box._built = false;   // обычный экран «Обработка» после проверки соберётся заново
+  box.innerHTML = `<div id="rvRoot" class="rvroot">
+    <div class="head"><div><h1>Проверка моментов</h1><div class="sub" id="rvSub"></div></div>
+      <div style="display:flex;gap:10px"><button class="btn danger" data-act="cancel">${ico('x')}Отменить</button></div></div>
     <div class="rvlist scroll" id="rvList"></div>
-    <div class="rvbar"><button class="btn" data-rv="add">＋ Добавить момент</button><span class="mute small" id="rvSum"></span><span style="flex:1"></span>
+    <div class="rvbar"><button class="btn" data-rv="add">${ico('plus')}Добавить момент</button><span class="mute small" id="rvSum" role="status"></span><span style="flex:1"></span>
       <button class="btn" data-rv="skip">Пропустить серию</button><button class="btn p" id="rvGo" data-rv="go">Монтировать выбранные</button></div></div>`;
   $('#rvList').innerHTML = S.rv.moments.map(rvRow).join('');
   S.rv.moments.forEach(rvWantMedia);
   rvSummary();
 }
 function rvTime(m, k) {
-  const b = (d, l) => `<button class="btn sm rvn" data-rv="nudge" data-f="${k}" data-d="${d}">${l}</button>`;
-  return `<div class="rvt"><span class="mute small">${k === 'start' ? 'Начало' : 'Конец'}</span>${b(-2, '−2')}${b(-0.5, '−½')}<input class="inp rvtin" data-rv="tin" data-f="${k}" value="${fmtTs(m[k])}" title="мин:сек.десятые">${b(0.5, '+½')}${b(2, '+2')}</div>`;
+  const nm = k === 'start' ? 'начала' : 'конца';
+  const b = (d, l) => `<button type="button" class="btn sm rvn" data-rv="nudge" data-f="${k}" data-d="${d}" aria-label="Сдвинуть время ${nm}: ${l} с">${l}</button>`;
+  return `<div class="rvt"><span class="mute small">${k === 'start' ? 'Начало' : 'Конец'}</span>${b(-2, '−2')}${b(-0.5, '−½')}<input class="inp rvtin" data-rv="tin" data-f="${k}" value="${fmtTs(m[k])}" title="мин:сек.десятые" aria-label="Время ${nm}, мин:сек">${b(0.5, '+½')}${b(2, '+2')}</div>`;
 }
 function rvRow(m) {
   const d = m.end - m.start, fr = S.rv.frames;
   return `<div class="rvrow ${m.include ? '' : 'off'} ${d < 1 ? 'bad' : ''}" data-k="${m._k}">
-    <input type="checkbox" class="rvck" data-rv="inc" ${m.include ? 'checked' : ''} title="Монтировать этот момент">
+    <input type="checkbox" class="rvck" data-rv="inc" ${m.include ? 'checked' : ''} title="Монтировать этот момент" aria-label="Монтировать этот момент">
     <div class="rvmain">
-      <input class="inp rvtitle" data-rv="title" value="${esc(m.title)}" maxlength="80" placeholder="Название клипа">
+      <input class="inp rvtitle" data-rv="title" value="${esc(m.title)}" maxlength="80" placeholder="Название клипа" aria-label="Название клипа">
       <div class="rvtimes">${rvTime(m, 'start')}${rvTime(m, 'end')}<span class="pill ${d < 1 ? 'r' : 'm'} rvdur">${d >= 0 ? d.toFixed(1) : '—'} с</span></div>
       <div class="rvtext small" data-text>${esc(m.text || '…')}</div>
       <div class="mute small">${m.id == null ? 'Добавлено вручную' : esc(catLabel(m.category)) + (m.why ? ' · ' + esc(m.why) : '')}</div>
     </div>
     <div class="rvfr"><div><img data-fr="start" ${fr[m.start] ? `src="${fr[m.start]}"` : ''} alt=""><span>начало</span></div><div><img data-fr="end" ${fr[m.end] ? `src="${fr[m.end]}"` : ''} alt=""><span>конец</span></div></div>
-    ${m.id == null ? '<span class="x" data-rv="del" title="Убрать">×</span>' : '<span></span>'}</div>`;
+    ${m.id == null ? `<button type="button" class="btn sm ghost rvdel" data-rv="del" title="Убрать момент" aria-label="Убрать момент">${ico('x')}</button>` : '<span></span>'}</div>`;
 }
 function rvFind(el) { const row = el.closest('.rvrow'); return row && S.rv ? { row, m: S.rv.moments.find(x => x._k === +row.dataset.k) } : {}; }
 function rvSummary() {
@@ -986,7 +1209,12 @@ function rvSummary() {
 }
 function rvRedraw(m) {   // one row after a bound changed
   const row = $(`.rvrow[data-k="${m._k}"]`); if (!row) return;
+  const ae = document.activeElement, keep = ae && row.contains(ae) && ae.dataset.rv ? [ae.dataset.rv, ae.dataset.f, ae.dataset.d] : null;
   row.outerHTML = rvRow(m); rvSummary(); rvWantMedia(m);
+  if (keep) {   // перерисовка строки не должна ронять фокус с кнопки или поля
+    const sel = `.rvrow[data-k="${m._k}"] [data-rv="${keep[0]}"]` + (keep[1] ? `[data-f="${keep[1]}"]` : '') + (keep[2] != null ? `[data-d="${keep[2]}"]` : '');
+    const n = $(sel); if (n) n.focus();
+  }
 }
 function rvWantMedia(m) {   // transcript text and the two frames, debounced; ffmpeg runs one grab at a time
   clearTimeout(RV_KEEP.timers[m._k]);
@@ -994,7 +1222,7 @@ function rvWantMedia(m) {   // transcript text and the two frames, debounced; ff
     const job = S.rv && S.rv.job; if (!job) return;
     api().review_text(job, m.start, m.end).then(t => {
       m.text = t || ''; const el = $(`.rvrow[data-k="${m._k}"] [data-text]`); if (el) el.textContent = m.text || 'Речи в этом куске нет';
-    });
+    }).catch(() => { });
     ['start', 'end'].forEach(k => {
       const t = m[k]; if (S.rv.frames[t]) return;
       RV_KEEP.queue = RV_KEEP.queue.then(() => (S.rv && S.rv.job === job ? api().review_frame(job, t) : null)).then(uri => {
@@ -1025,14 +1253,17 @@ async function rvGo() {
   const rv = S.rv; if (!rv || rv.busy) return;
   const bad = rv.moments.find(m => m.include && m.end - m.start < 1); if (bad) return toast('У одного из моментов конец раньше начала');
   rv.busy = true; rvSummary();
-  const r = await api().review_submit(rv.job, rv.moments.map(m => ({ id: m.id, include: m.include, title: m.title, start: m.start, end: m.end })));
-  if (r && r.error) { rv.busy = false; rvSummary(); return toast(r.error); }
+  let r;
+  try { r = await api().review_submit(rv.job, rv.moments.map(m => ({ id: m.id, include: m.include, title: m.title, start: m.start, end: m.end }))); }
+  catch (e) { rv.busy = false; rvSummary(); return; }   // баннер уже показан обёрткой api()
+  if (r && r.error) { rv.busy = false; rvSummary(); return fail(r.error); }
   toast('Начинаю монтаж'); S.rvDone = rv.job; S.rv = null; await poll(); if (S.screen === 'run') renderRun();
 }
 async function rvSkip() {
   if (!S.rv || !(await confirmBox('Пропустить серию?', 'Ничего не будет смонтировано. Анализ сохранится: при повторном добавлении серии расшифровка и моменты не пересчитаются.', 'Пропустить'))) return;
   if (!S.rv) return;
-  S.rvDone = S.rv.job; await api().review_skip(S.rv.job); S.rv = null; await poll(); if (S.screen === 'run') renderRun();
+  try { await api().review_skip(S.rv.job); } catch (e) { return; }
+  S.rvDone = S.rv.job; S.rv = null; await poll(); if (S.screen === 'run') renderRun();
 }
 document.addEventListener('click', e => {
   const el = e.target.closest('[data-rv]'); if (!el || !S.rv) return;
@@ -1062,8 +1293,9 @@ function visibleClips() { return S.clips.filter(c => S.clipFilter === 'all' || c
 async function saveClipTitle(file, title) {
   title = String(title || '').trim(); const c = S.clips.find(x => x.file === file);
   if (!c || !title || title === c.title) return false;
-  const r = await api().set_clip_title(file, title);
-  if (r && r.error) { toast(r.error); return false; }
+  let r;
+  try { r = await api().set_clip_title(file, title); } catch (e) { return false; }
+  if (r && r.error) { fail(r.error); return false; }
   c.title = r.title; toast('Название сохранено'); return true;
 }
 function startCardTitleEdit(file) {
@@ -1077,24 +1309,28 @@ function startCardTitleEdit(file) {
 }
 function openPlayer(file) {
   if (!S.clips.some(c => c.file === file)) return;
+  const prev = document.activeElement;
   closePlayer();
   const ov = document.createElement('div'); ov.className = 'plov'; ov.id = 'pl'; document.body.appendChild(ov);
-  S.pl = { file, ov }; drawPlayer();
+  S.pl = { file, ov, prev }; drawPlayer();
 }
 function closePlayer() {
   if (!S.pl) return;
   const v = $('video', S.pl.ov); if (v) { v.pause(); v.removeAttribute('src'); v.load(); }   // lets go of the file (re-render replaces it)
+  const prev = S.pl.prev;
   S.pl.ov.remove(); S.pl = null;
+  if (prev && prev.focus && document.contains(prev)) prev.focus();   // фокус возвращается на карточку клипа
 }
 function drawPlayer() {
   const list = visibleClips(), i = list.findIndex(c => c.file === S.pl.file), c = list[i]; if (!c) return closePlayer();
   const old = $('video', S.pl.ov); if (old) { old.pause(); old.removeAttribute('src'); old.load(); }
-  S.pl.ov.innerHTML = `<div class="plbox">
+  const was = document.activeElement && S.pl.ov.contains(document.activeElement) ? document.activeElement.dataset.pl : null;
+  S.pl.ov.innerHTML = `<div class="plbox" role="dialog" aria-modal="true" aria-label="Просмотр клипа">
     <div class="plvid"><video id="plV" src="${esc(c.url || '')}" controls autoplay playsinline></video>
-      <button class="plnav prev" data-pl="prev" ${i > 0 ? '' : 'disabled'} title="Предыдущий (←)">‹</button><button class="plnav next" data-pl="next" ${i < list.length - 1 ? '' : 'disabled'} title="Следующий (→)">›</button></div>
+      <button type="button" class="plnav prev" data-pl="prev" ${i > 0 ? '' : 'disabled'} title="Предыдущий (←)" aria-label="Предыдущий клип">‹</button><button type="button" class="plnav next" data-pl="next" ${i < list.length - 1 ? '' : 'disabled'} title="Следующий (→)" aria-label="Следующий клип">›</button></div>
     <div class="plside">
-      <div style="display:flex;justify-content:space-between;align-items:center"><span class="sec" style="margin:0">Клип ${i + 1} из ${list.length}</span><span class="x" data-pl="close" title="Закрыть (Esc)">×</span></div>
-      <input class="inp" id="plTitle" value="${esc(c.title)}" maxlength="100" title="Название клипа — Enter, чтобы сохранить">
+      <div style="display:flex;justify-content:space-between;align-items:center"><span class="sec" style="margin:0">Клип ${i + 1} из ${list.length}</span><button type="button" class="btn sm ghost" data-pl="close" title="Закрыть (Esc)" aria-label="Закрыть">${ico('x')}</button></div>
+      <input class="inp" id="plTitle" value="${esc(c.title)}" maxlength="100" title="Название клипа — Enter, чтобы сохранить" aria-label="Название клипа">
       <div class="hint">Название уходит в шаблоны заливки. Заголовок на самом видео поменяется после перемонтажа.</div>
       <div class="kv"><span>Оценка</span><b class="score">${stars(c.score) || '—'}</b></div>
       <div class="kv"><span>Категория</span><b>${esc(catLabel(c.category) || '—')}</b></div>
@@ -1103,8 +1339,10 @@ function drawPlayer() {
       ${c.source ? `<div class="kv"><span>Серия</span><b style="max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(c.source)}">${esc(c.source)}</b></div>` : ''}
       <div class="sec" style="margin:6px 0 0">Почему этот момент</div><div class="plwhy">${esc(c.why || 'Нет описания')}</div>
       <div style="flex:1"></div>
-      ${c.start != null ? '<button class="btn" data-pl="rerender">↻ Перемонтировать</button>' : ''}
-      <button class="btn sm ghost" data-pl="external">Открыть во внешнем плеере</button></div></div>`;
+      ${c.start != null ? `<button type="button" class="btn" data-pl="rerender">${ico('refresh')}Перемонтировать</button>` : ''}
+      <button type="button" class="btn sm ghost" data-pl="external">Открыть во внешнем плеере</button></div></div>`;
+  const back = (was && $(`[data-pl="${was}"]:not([disabled])`, S.pl.ov)) || $('[data-pl="close"]', S.pl.ov);
+  if (back) back.focus();
 }
 function plStep(d) {
   const list = visibleClips(), i = list.findIndex(c => c.file === S.pl.file), n = list[i + d];
@@ -1118,12 +1356,21 @@ document.addEventListener('click', e => {
   if (a === 'close') return closePlayer();
   if (a === 'prev') return plStep(-1);
   if (a === 'next') return plStep(1);
-  if (a === 'external') return api().open_clip(S.pl.file);
+  if (a === 'external') return api().open_clip(S.pl.file).catch(() => { });
   if (a === 'rerender') { const f = S.pl.file; closePlayer(); return openRerender(f); }
 });
 document.addEventListener('keydown', e => {
   if (!S.pl) return;
   if (e.key === 'Escape') return closePlayer();
+  if (e.key === 'Tab') {   // Tab не уходит за пределы окна плеера
+    const f = $$('button, input, video[controls]', S.pl.ov).filter(x => !x.disabled && x.offsetParent);
+    if (!f.length) return;
+    const a = document.activeElement;
+    if (!S.pl.ov.contains(a)) { e.preventDefault(); f[0].focus(); }
+    else if (e.shiftKey && a === f[0]) { e.preventDefault(); f[f.length - 1].focus(); }
+    else if (!e.shiftKey && a === f[f.length - 1]) { e.preventDefault(); f[0].focus(); }
+    return;
+  }
   if (e.target.id === 'plTitle') { if (e.key === 'Enter') { e.target.blur(); } return; }
   if (/INPUT|TEXTAREA|SELECT/.test(e.target.tagName)) return;
   if (e.key === 'ArrowLeft') plStep(-1); else if (e.key === 'ArrowRight') plStep(1);
@@ -1145,18 +1392,20 @@ async function openRerender(file) {
   if (v === null) return;
   const s = parseTs($('#rrS').value), e = parseTs($('#rrE').value);
   if (isNaN(s) || isNaN(e) || e - s < 1) return toast('Проверь время: конец должен быть позже начала');
-  const r = await api().rerender_clip(file, s, e, String(v === true ? c.title : v).trim() || c.title);
-  if (r && r.error) return toast(r.error);
+  let r;
+  try { r = await api().rerender_clip(file, s, e, String(v === true ? c.title : v).trim() || c.title); } catch (er) { return; }
+  if (r && r.error) return fail(r.error);
   toast('Перемонтаж запущен'); poll();
 }
 function rerenderWatch(p) {
   const r = p.rerender || {}, was = S.rrWas; S.rrWas = r.status;
   let b = $('#rrBanner');
   if (r.status === 'running') {
-    if (!b) { b = document.createElement('div'); b.id = 'rrBanner'; b.className = 'rrbanner'; document.body.appendChild(b); }
+    if (!b) { b = document.createElement('div'); b.id = 'rrBanner'; b.className = 'rrbanner'; b.setAttribute('role', 'status'); document.body.appendChild(b); }
     b.textContent = `Перемонтаж «${r.title}»: ${Math.round((r.progress || 0) * 100)}%` + (r.notice ? ' · ' + r.notice : '');
   } else if (b) b.remove();
   if (was === 'running' && r.status === 'done') { toast(r.message || 'Клип перемонтирован'); loadClips(); }
-  if (was === 'running' && r.status === 'error') toast('Перемонтаж не вышел: ' + (r.error || 'ошибка'));
+  if (was === 'running' && r.status === 'error') showError('Перемонтаж не вышел: ' + (r.error || 'ошибка'), { key: 'rerender' });
+  if (r.status === 'running') hideError('rerender');
 }
 function extraWatch(p) { reviewWatch(p); rerenderWatch(p); }
