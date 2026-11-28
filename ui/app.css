@@ -103,7 +103,7 @@ input[type=color]::-webkit-color-swatch{border:1px solid #444;border-radius:var(
 .kv b{color:var(--text);font-weight:600}
 
 /* new */
-.grid2{display:grid;grid-template-columns:minmax(0,1fr) clamp(320px,29vw,440px);gap:var(--gap,16px);flex:1;min-height:360px}
+.grid2{display:grid;grid-template-columns:minmax(0,1fr) clamp(340px,29vw,440px);gap:var(--gap,16px);flex:1;min-height:360px}
 .drop{border:1.5px dashed #3a3a4d;border-radius:var(--r5);padding:20px;display:flex;align-items:center;gap:18px;background:radial-gradient(600px 120px at 30% 0,rgba(255,46,126,.08),transparent);transition:.15s;flex:none}
 .drop.hover{border-color:var(--pink);background:rgba(255,46,126,.08)}
 .drop .ic{width:52px;height:52px;border-radius:var(--r4);background:rgba(255,46,126,.14);display:grid;place-items:center;color:var(--pink);flex:none}
@@ -138,7 +138,7 @@ input[type=color]::-webkit-color-swatch{border:1px solid #444;border-radius:var(
 .pv .badge{position:absolute;font-size:10px;background:var(--cyan);color:#000;font-weight:700;padding:1px 6px;border-radius:var(--r1);transform:translate(-50%,0);pointer-events:none;white-space:nowrap}
 
 /* style */
-.sgrid{display:grid;grid-template-columns:clamp(210px,17vw,280px) minmax(0,1fr) clamp(270px,22vw,340px);gap:var(--gap,16px);flex:1;min-height:420px}
+.sgrid{display:grid;grid-template-columns:clamp(220px,17vw,280px) minmax(0,1fr) clamp(290px,22vw,340px);gap:var(--gap,16px);flex:1;min-height:420px}
 .tips{display:flex;flex-direction:column;gap:10px;font-size:var(--fs-sm);color:var(--mute);width:140px;flex:none}
 .lay{display:flex;align-items:center;gap:10px;padding:9px 10px;border-radius:var(--r3);font-size:var(--fs-md);cursor:pointer}
 .lay:hover{background:#181822}
@@ -217,7 +217,7 @@ input[type=color]::-webkit-color-swatch{border:1px solid #444;border-radius:var(
 .hint{font-size:var(--fs-sm);color:var(--mute)}
 
 /* split layouts (publish, tiktok, run, settings) */
-.split{display:grid;grid-template-columns:minmax(0,1fr) clamp(320px,30vw,460px);gap:var(--gap,16px);flex:1;min-height:0}
+.split{display:grid;grid-template-columns:minmax(0,1fr) clamp(350px,30vw,460px);gap:var(--gap,16px);flex:1;min-height:0}
 .rgrid{display:grid;grid-template-columns:1fr 1fr;gap:var(--gap,16px);flex:1;min-height:260px}
 .rgrid>*{min-width:0}.rgrid.solo{grid-template-columns:minmax(0,1fr)}
 .rcol{display:flex;flex-direction:column;gap:12px;min-height:0}

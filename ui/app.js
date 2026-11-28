@@ -32,7 +32,7 @@ const API_RU = {
   tt_add_gdrive: 'прочитать Google Диск', tt_add_clips: 'поставить клипы в очередь TikTok', tt_start: 'запустить заливку в TikTok', tt_stop: 'остановить заливку', tt_clear_done: 'убрать готовые',
   tt_update: 'изменить запись в очереди TikTok', tt_remove: 'убрать из очереди TikTok',
 };
-const API_QUIET = new Set(['progress', 'system', 'update_info', 'font_data', 'logo_data']);   // эти сбои обрабатывает вызывающий код
+const API_QUIET = new Set(['init', 'progress', 'system', 'update_info', 'font_data', 'logo_data']);   // эти сбои обрабатывает вызывающий код
 function ruErr(e) {
   const m = String((e && e.message) || e || '').trim();
   if (/^HTTP \d+/.test(m)) return `программа не ответила (${m})`;
@@ -49,7 +49,8 @@ const api = () => {
     get: (_, name) => (...args) => {
       const onFail = e => {
         if (!API_QUIET.has(name)) showError(`Не удалось ${API_RU[name] || 'выполнить действие'}: ${ruErr(e)}`, { key: 'api:' + name });
-        const err = e instanceof Error ? e : new Error(String(e)); err.shown = true; throw err;
+        if (API_QUIET.has(name)) console.warn(name, e);
+        const err = e instanceof Error ? e : new Error(String(e)); err.shown = !API_QUIET.has(name) || name === 'init'; throw err;
       };
       let p; try { p = Promise.resolve(raw[name](...args)); } catch (e) { p = Promise.reject(e); }
       return p.catch(onFail);
@@ -107,7 +108,7 @@ window.addEventListener('unhandledrejection', e => { if (e.reason && e.reason.sh
 function modal(html) {
   return new Promise(resolve => {
     $('#modalBody').innerHTML = html; $('#modal').classList.add('on');
-    const inp = $('#modalBody textarea') || $('#modalBody input'); if (inp) setTimeout(() => inp.focus(), 30);
+    const inp = $('#modalBody textarea') || $('#modalBody input'); setTimeout(() => (inp || $('#modalBody .btn.p') || $('#modalBody button') || $('#modalBody')).focus(), 30);
     const prev = document.activeElement;
     const done = v => { const ai = $('#tcAi'); if (ai) editTimecodes._ai = ai.checked; $('#modal').classList.remove('on'); modal._cancel = null; if (prev && prev.focus && document.contains(prev)) prev.focus(); resolve(v); };
     modal._cancel = () => done(null);
@@ -116,7 +117,7 @@ function modal(html) {
       done(b.dataset.m === 'ok' ? (inp ? inp.value : true) : null);
     };
     $('#modalBody').onkeydown = e => {
-      if (e.key === 'Enter' && (e.target.tagName !== 'TEXTAREA' || e.ctrlKey)) done(inp ? inp.value : true);
+      if (e.key === 'Enter' && e.target.tagName !== 'BUTTON' && (e.target.tagName !== 'TEXTAREA' || e.ctrlKey)) done(inp ? inp.value : true);
       if (e.key === 'Escape') done(null);
     };
   });
@@ -640,12 +641,14 @@ function renderUp(force) {
 /* ------------------------------------------------------------------ TIKTOK */
 const TT_PRIV = { PUBLIC_TO_EVERYONE: 'Все', MUTUAL_FOLLOW_FRIENDS: 'Друзья', FOLLOWER_OF_CREATOR: 'Подписчики', SELF_ONLY: 'Только я' };
 async function loadTT(refresh) {
-  S.tt = await api().tt_account(!!refresh);
+  try { S.tt = await api().tt_account(!!refresh); } catch (e) { S.ttFailed = true; if (S.screen === 'tt') renderTT(true); return; }
+  S.ttFailed = false;
   S.ttKeys = S.ttKeys && !S.tt.keys;
   if (S.screen === 'tt') renderTT(true);
 }
 function renderTT(force) {
   if (S.screen !== 'tt') return;
+  if (!S.tt && S.ttFailed) { $('#s-tt').innerHTML = `<div class="head"><div><h1>TikTok</h1><div class="sub">Не получилось загрузить данные аккаунта</div></div><button class="btn" data-act="ttrefresh">${ico('refresh')}Повторить</button></div>${emptyHTML('alert', 'Нет данных TikTok', 'Проверь интернет и нажми «Повторить».')}`; return; }
   if (!S.tt) { $('#s-tt').innerHTML = `<div class="head"><div><h1>TikTok</h1><div class="sub">Загружаю…</div></div></div><div class="split"><div class="card scroll"><div class="sk rowsk"></div><div class="sk rowsk"></div><div class="sk rowsk"></div></div><div class="rcol"><div class="sk" style="height:110px"></div><div class="sk" style="height:200px"></div></div></div>`; loadTT(); return; }
   if (!force && S.ttFocus) return;
   const q = S.prog.tiktok || { items: [] }, items = q.items || [], a = S.tt, ts = S.settings.tiktok;
@@ -932,7 +935,8 @@ document.addEventListener('change', e => {
   if (t.dataset.ttf) { api().tt_update(t.dataset.id, { [t.dataset.ttf]: t.value }); }
   if (t.hasAttribute('data-ttpause')) { S.settings.tiktok.pause = +t.value; save(); }
 });
-document.addEventListener('focusin', e => { if (e.target.closest('#s-up')) S.upFocus = true; if (e.target.closest('#s-tt')) S.ttFocus = true; });
+const isField = e => /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName);
+document.addEventListener('focusin', e => { if (!isField(e)) return; if (e.target.closest('#s-up')) S.upFocus = true; if (e.target.closest('#s-tt')) S.ttFocus = true; });
 document.addEventListener('focusout', e => { if (e.target.closest('#s-up')) { S.upFocus = false; } if (e.target.closest('#s-tt')) { S.ttFocus = false; } });
 window.addEventListener('resize', () => { if (S.screen === 'style') refreshPreviews(); });
 // let Python receive dropped files anywhere in the window
@@ -944,7 +948,7 @@ document.addEventListener('drop', e => { e.preventDefault(); setTimeout(poll, 40
    Enter/Пробел их нажимает, а фокус после перерисовки возвращается на тот же элемент. */
 const A11Y_CLICK = ['act', 'cat', 'subs', 'nosubs', 'tc', 'rm', 'tg', 'stytg', 'vis', 'vis2', 'layer-pick', 'font', 'logo', 'pos', 'styseg', 'safe', 'ck', 'clip', 'cf', 'link', 'preset', 'delpreset',
   'ttmode', 'ttpriv', 'ttvar', 'var', 'retry', 'uprm', 'ttretry', 'ttrm', 'sf', 'sf-close'].map(k => `[data-${k}]`).join(',');
-const A11Y_PRESSED = '.chip[data-cat],.seg span,.lay,.font,.filters span,.pos9 i,.clip';
+const A11Y_PRESSED = '.chip[data-cat],.seg span,.lay,.font,.filters span,.pos9 i';
 const A11Y_NATIVE = /^(BUTTON|INPUT|SELECT|TEXTAREA|A)$/;
 function enhanceA11y() {
   for (const el of $$(A11Y_CLICK)) {
@@ -970,7 +974,7 @@ document.addEventListener('keydown', e => {
   el.click();
   if (at && box) setTimeout(() => {   // после перерисовки вернуть фокус на «тот же» элемент
     if (document.activeElement && document.activeElement !== document.body) return;
-    const again = [...box.querySelectorAll(`[${at.name}]`)].find(x => x.getAttribute(at.name) === at.value) || (box.id ? document.getElementById(box.id) : null);
+    const again = [...box.querySelectorAll(`[${at.name}]`)].find(x => x.getAttribute(at.name) === at.value) || null;
     const target = again && again.isConnected ? again : null; if (target) target.focus();
   }, 120);
 });
@@ -979,7 +983,13 @@ document.addEventListener('keydown', e => {
 let lastJobsSig = '', lastUpSig = '', lastTTSig = '', lastTTStat = '';
 async function poll() {
   try {
-    const p = await api().progress(S.logSeq);
+    let p;
+    try { p = await api().progress(S.logSeq); } catch (e) {
+      console.warn(e);
+      if (++pollFails >= 3) showError('Потеряна связь с программой. Пробую переподключиться…', { key: 'conn', title: 'Нет связи' });
+      return;
+    }
+    pollFails = 0; hideError('conn');
     S.prog = p;
     if (p.log.length) { S.log.push(...p.log); S.log = S.log.slice(-300); S.logSeq = p.log[p.log.length - 1].seq; }
     const doneClips = p.jobs.reduce((a, j) => a + (j.clips || 0), 0);
@@ -997,11 +1007,7 @@ async function poll() {
     lastTTSig = tsig; lastTTStat = tstat;
     renderBadges();
     reportJobErrors(p);
-    pollFails = 0; hideError('conn');
-  } catch (e) {
-    console.warn(e);
-    if (++pollFails >= 3) showError('Потеряна связь с программой. Пробую переподключиться…', { key: 'conn', title: 'Нет связи' });
-  }
+  } catch (e) { console.warn(e); showError('Ошибка при обновлении экрана: ' + ruErr(e), { key: 'render' }); }
 }
 let pollFails = 0, errSeeded = false; const errSeen = new Set();
 /* новые ошибки серий / заливок попадают в баннер один раз; то, что было до запуска, молча запоминаем */
