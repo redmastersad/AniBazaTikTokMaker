@@ -31,7 +31,7 @@ const API_RU = {
   tt_account: 'получить данные TikTok', tt_save_keys: 'сохранить ключи TikTok', tt_login: 'войти в TikTok', tt_add_folder: 'добавить папку в TikTok', tt_add_files: 'добавить файлы в TikTok',
   tt_add_gdrive: 'прочитать Google Диск', tt_add_clips: 'поставить клипы в очередь TikTok', tt_start: 'запустить заливку в TikTok', tt_stop: 'остановить заливку', tt_clear_done: 'убрать готовые',
   tt_update: 'изменить запись в очереди TikTok', tt_remove: 'убрать из очереди TikTok',
-  review_submit: 'запустить монтаж', review_skip: 'пропустить серию', set_clip_title: 'сохранить название клипа', rerender_clip: 'запустить перемонтаж',
+  review_submit: 'запустить монтаж', review_skip: 'пропустить серию', set_clip_title: 'сохранить название клипа', rerender_clip: 'запустить перемонтаж', rerender_cancel: 'отменить перемонтаж',
 };
 const API_QUIET = new Set(['init', 'progress', 'system', 'update_info', 'font_data', 'logo_data', 'app_music', 'review_text', 'review_frame']);   // эти сбои обрабатывает вызывающий код
 function ruErr(e) {
@@ -285,11 +285,12 @@ $$('.nav').forEach(n => n.onclick = () => go(n.dataset.s));
 /* ------------------------------------------------------------------ sidebar */
 function renderSys() {
   const s = S.system || {}, g = s.gpu, o = s.ollama || {};
-  const model = S.settings.ollama_model, has = (o.models || []).some(m => m === model || m.startsWith(model + ':'));
+  const model = S.settings.ollama_model, eff = s.model_effective, has = !!eff;   // eff: what the analysis would really use (fallback included)
+  const shown = eff && eff.replace(/:latest$/, '') !== String(model).replace(/:latest$/, '') ? `${model} → ${eff}` : model;
   $('#sys').innerHTML = (g
     ? `<div class="t"><span><span class="dot"></span>${esc(g.name)}</span><span>${g.used.toFixed(1)}/${g.total.toFixed(0)} ГБ</span></div><div class="bar"><i style="width:${Math.round(g.used / g.total * 100)}%"></i></div>`
     : `<div class="t"><span><span class="dot off"></span>Видеокарта не найдена</span></div><div style="height:10px"></div>`) +
-    `<div class="t"><span><span class="dot ${o.ok && has ? '' : 'off'}"></span>Ollama · ${esc(model)}</span><span>${!o.ok ? 'выкл' : has ? 'готов' : 'нет модели'}</span></div>` +
+    `<div class="t"><span><span class="dot ${o.ok && has ? '' : 'off'}"></span>Ollama · ${esc(shown)}</span><span>${!o.ok ? 'выкл' : has ? 'готов' : 'нет модели'}</span></div>` +
     (S.upd && S.upd.available ? `<div class="upd" data-act="update">${ico('refresh')}Есть обновление — обновить</div>`
       : S.upd && S.upd.version ? `<div class="t ver"><span>Версия ${esc(S.upd.version)}</span></div>` : '');
 }
@@ -784,6 +785,7 @@ function renderSettings() {
       <div class="row"><span>Видеокарта</span><span class="${g ? '' : 'mute'}">${g ? esc(g.name) + ` · ${g.total.toFixed(0)} ГБ` : 'не найдена (будет медленно на процессоре)'}</span></div>
       <div class="row"><span>Распознавание речи</span><select data-set="whisper_model">${[['large-v3', 'large-v3 · точнее (6+ ГБ)'], ['medium', 'medium · быстрее'], ['small', 'small · для слабых ПК']].map(([v, l]) => `<option value="${v}" ${v === st.whisper_model ? 'selected' : ''}>${l}</option>`).join('')}</select></div>
       <div class="row"><span>Ollama</span><span>${o.ok ? `<span class="dot"></span>работает · ${(o.models || []).length} моделей` : '<span class="dot off"></span>не запущена — открой Ollama'}</span></div>
+      ${o.ok && S.system.model_effective && S.system.model_effective.replace(/:latest$/, '') !== String(st.ollama_model).replace(/:latest$/, '') ? `<div class="row"><span>Будет использована <span class="mute small">выбранной «${esc(st.ollama_model)}» нет в Ollama</span></span><b>${esc(S.system.model_effective)}</b></div>` : ''}
       <div class="row"><span>Память нейросети (контекст) <span class="mute small">больше = длиннее куски серии за раз</span></span><select data-num="num_ctx">${[[32768, '32k · лучше, нужно ~20 ГБ'], [16384, '16k · быстрее'], [8192, '8k · для слабых ПК']].map(([v, l]) => `<option value="${v}" ${v === +st.num_ctx ? 'selected' : ''}>${l}</option>`).join('')}</select></div>
       <div class="row"><span>Срез вшитых сабов <span class="mute small">сколько отрезать снизу</span></span><div style="display:flex;gap:10px;align-items:center;width:200px"><input type="range" min="8" max="35" step="1" value="${st.hardsub_band}" data-num="hardsub_band"><b id="vBand" class="small" style="width:46px">${st.hardsub_band}%</b></div></div>
       <div class="row"><span>Кодек <span class="mute small">NVENC быстрее, нужна видеокарта NVIDIA</span></span><select data-set="codec">${[['auto', 'Авто'], ['nvenc', 'NVENC (видеокарта)'], ['x264', 'x264 (процессор)']].map(([v, l]) => `<option value="${v}" ${v === st.codec ? 'selected' : ''}>${l}</option>`).join('')}</select></div>
@@ -809,7 +811,7 @@ document.addEventListener('click', async e => {
   if (a === 'go-new') return go('new');
   if (a === 'pause') { await api().pause(); return poll(); }
   if (a === 'resume') { await api().resume(); return poll(); }
-  if (a === 'cancel') { if (await confirmBox('Отменить обработку?', 'Текущий клип не сохранится, готовые останутся.', 'Отменить')) { await api().cancel(); poll(); } return; }
+  if (a === 'cancel') { if (await confirmBox('Остановить всю очередь?', 'Остановится обработка всех серий: текущий клип не сохранится, готовые останутся, серии в очереди не обработаются.', 'Остановить всё')) { await api().cancel(); poll(); } return; }
   if (a === 'clearjobs') { await api().queue_clear_finished(); return poll(); }
   if (a === 'outdir') { const d = await api().pick_out_dir(); if (d) { S.settings.out_dir = d; S.clips = []; go(S.screen); } return; }
   if (a === 'pickmusic') { const r = await api().pick_music(); if (r) { S.music = r.music; set('music', r.name); if (S.screen === 'new') renderNew(); toast('Трек добавлен'); } return; }
@@ -1081,7 +1083,7 @@ function playAppMusic() {
   if (!appAudio || !S.settings.app_music) return;
   appAudio.play().catch(() => {
     // WebView blocks autoplay until the first click: start on it
-    document.addEventListener('pointerdown', () => { if (S.settings.app_music) appAudio.play().catch(() => { }); }, { once: true });
+    document.addEventListener('pointerdown', () => { if (S.settings.app_music && !S.pl) appAudio.play().catch(() => { }); }, { once: true });
   });
 }
 async function initAppMusic() {
@@ -1162,7 +1164,8 @@ function reviewWatch(p) {
 }
 function reviewScreen() {
   const j = S.rv && S.prog.jobs.find(x => x.id === S.rv.job && x.status === 'review'); if (!j) return false;
-  if (!$('#rvRoot')) mountReview(j);
+  const root = $('#rvRoot');
+  if (!root || root.dataset.job !== S.rv.job) mountReview(j);   // another episode needs its own rows
   rvHead(j);   // обновляется только подпись: поля, фокус и прокрутка списка не трогаются
   return true;
 }
@@ -1172,9 +1175,9 @@ function rvHead(j) {
 }
 function mountReview(j) {
   const box = $('#s-run'); box._built = false;   // обычный экран «Обработка» после проверки соберётся заново
-  box.innerHTML = `<div id="rvRoot" class="rvroot">
+  box.innerHTML = `<div id="rvRoot" class="rvroot" data-job="${esc(j.id)}">
     <div class="head"><div><h1>Проверка моментов</h1><div class="sub" id="rvSub"></div></div>
-      <div style="display:flex;gap:10px"><button class="btn danger" data-act="cancel">${ico('x')}Отменить</button></div></div>
+      <div style="display:flex;gap:10px"><button class="btn danger" data-rv="cancelep" title="Пропустить только эту серию, остальные в очереди продолжатся">${ico('x')}Отменить</button></div></div>
     <div class="rvlist scroll" id="rvList"></div>
     <div class="rvbar"><button class="btn" data-rv="add">${ico('plus')}Добавить момент</button><span class="mute small" id="rvSum" role="status"></span><span style="flex:1"></span>
       <button class="btn" data-rv="skip">Пропустить серию</button><button class="btn p" id="rvGo" data-rv="go">Монтировать выбранные</button></div></div>`;
@@ -1236,16 +1239,17 @@ function rvSetTime(m, f, v) {
   v = Math.max(0, S.rv.dur ? Math.min(v, S.rv.dur) : v); m[f] = Math.round(v * 10) / 10; rvRedraw(m);
 }
 async function rvAdd() {
+  const rv = S.rv; if (!rv) return;   // the job this dialog was opened for
   const last = S.rv.moments.length ? Math.max(...S.rv.moments.map(m => m.end)) : 0;
   const v = await modal(`<b style="font-size:16px">Добавить момент</b>
     <input class="inp" id="rvaT" placeholder="Название (можно пустое)" maxlength="80">
     <div style="display:flex;gap:10px"><label class="mute small" style="flex:1">Начало<input class="inp" id="rvaS" value="${fmtTs(last)}"></label><label class="mute small" style="flex:1">Конец<input class="inp" id="rvaE" value="${fmtTs(last + 30)}"></label></div>
     <div class="mute small">Время в формате мин:сек, например 12:30 или 1:02:10.5</div>
     <div style="display:flex;gap:10px;justify-content:flex-end"><button class="btn" data-m="no">Отмена</button><button class="btn p" data-m="ok">Добавить</button></div>`);
-  if (v === null || !S.rv) return;
+  if (v === null || !S.rv || S.rv !== rv) return;   // the review moved to another episode meanwhile
   const s = parseTs($('#rvaS').value), e = parseTs($('#rvaE').value);
   if (isNaN(s) || isNaN(e) || e - s < 1) return toast('Проверь время: конец должен быть позже начала');
-  const m = { id: null, include: true, title: String(v === true ? '' : v).trim() || 'Свой момент', start: Math.round(s * 10) / 10, end: Math.min(Math.round(e * 10) / 10, S.rv.dur || 1e9), why: '', category: 'manual', score: 5, text: '', _k: ++RV_KEEP.seq };
+  const m = { id: null, include: true, title: String(v === true ? '' : v).trim(), start: Math.round(s * 10) / 10, end: Math.min(Math.round(e * 10) / 10, S.rv.dur || 1e9), why: '', category: 'manual', score: 5, text: '', _k: ++RV_KEEP.seq };
   S.rv.moments.push(m); $('#rvList').insertAdjacentHTML('beforeend', rvRow(m)); rvSummary(); rvWantMedia(m);
   const l = $('#rvList'); if (l) l.scrollTop = l.scrollHeight;
 }
@@ -1259,11 +1263,12 @@ async function rvGo() {
   if (r && r.error) { rv.busy = false; rvSummary(); return fail(r.error); }
   toast('Начинаю монтаж'); S.rvDone = rv.job; S.rv = null; await poll(); if (S.screen === 'run') renderRun();
 }
-async function rvSkip() {
-  if (!S.rv || !(await confirmBox('Пропустить серию?', 'Ничего не будет смонтировано. Анализ сохранится: при повторном добавлении серии расшифровка и моменты не пересчитаются.', 'Пропустить'))) return;
-  if (!S.rv) return;
-  try { await api().review_skip(S.rv.job); } catch (e) { return; }
-  S.rvDone = S.rv.job; S.rv = null; await poll(); if (S.screen === 'run') renderRun();
+async function rvSkip(cancel) {
+  const rv = S.rv;
+  if (!rv || !(await confirmBox(cancel ? 'Отменить эту серию?' : 'Пропустить серию?', 'Ничего не будет смонтировано' + (cancel ? ', остальные серии в очереди продолжатся' : '') + '. Анализ сохранится: при повторном добавлении серии расшифровка и моменты не пересчитаются.', cancel ? 'Отменить серию' : 'Пропустить'))) return;
+  if (S.rv !== rv) return;
+  try { await api().review_skip(rv.job); } catch (e) { return; }
+  S.rvDone = rv.job; S.rv = null; await poll(); if (S.screen === 'run') renderRun();
 }
 document.addEventListener('click', e => {
   const el = e.target.closest('[data-rv]'); if (!el || !S.rv) return;
@@ -1273,6 +1278,7 @@ document.addEventListener('click', e => {
   if (a === 'add') return rvAdd();
   if (a === 'go') return rvGo();
   if (a === 'skip') return rvSkip();
+  if (a === 'cancelep') return rvSkip(true);
 });
 document.addEventListener('change', e => {
   const el = e.target.closest('[data-rv]'); if (!el || !S.rv) return;
@@ -1312,13 +1318,15 @@ function openPlayer(file) {
   const prev = document.activeElement;
   closePlayer();
   const ov = document.createElement('div'); ov.className = 'plov'; ov.id = 'pl'; document.body.appendChild(ov);
-  S.pl = { file, ov, prev }; drawPlayer();
+  S.pl = { file, ov, prev }; if (appAudio) appAudio.pause();   // the window music must not play over the clip
+  drawPlayer();
 }
 function closePlayer() {
   if (!S.pl) return;
   const v = $('video', S.pl.ov); if (v) { v.pause(); v.removeAttribute('src'); v.load(); }   // lets go of the file (re-render replaces it)
   const prev = S.pl.prev;
   S.pl.ov.remove(); S.pl = null;
+  if (S.settings.app_music) playAppMusic();
   if (prev && prev.focus && document.contains(prev)) prev.focus();   // фокус возвращается на карточку клипа
 }
 function drawPlayer() {
@@ -1386,7 +1394,7 @@ async function openRerender(file) {
   if (!c || c.start == null) return toast('Для этого клипа нет данных о моменте: он сделан старой версией');
   const v = await modal(`<b style="font-size:16px">Перемонтировать клип</b>
     <div class="mute small">Серия: ${esc(c.source || '?')}. Клип смонтируется заново с текущим стилем, старый файл заменится. Распознавание речи берётся из кэша.</div>
-    <input class="inp" id="rrT" value="${esc(c.title)}" maxlength="80" placeholder="Название и заголовок на видео">
+    <input class="inp" id="rrT" value="${esc(c.title)}" maxlength="100" placeholder="Название и заголовок на видео">
     <div style="display:flex;gap:10px"><label class="mute small" style="flex:1">Начало<input class="inp" id="rrS" value="${fmtTs(c.start)}"></label><label class="mute small" style="flex:1">Конец<input class="inp" id="rrE" value="${fmtTs(c.end)}"></label></div>
     <div style="display:flex;gap:10px;justify-content:flex-end"><button class="btn" data-m="no">Отмена</button><button class="btn p" data-m="ok">Перемонтировать</button></div>`);
   if (v === null) return;
@@ -1401,10 +1409,16 @@ function rerenderWatch(p) {
   const r = p.rerender || {}, was = S.rrWas; S.rrWas = r.status;
   let b = $('#rrBanner');
   if (r.status === 'running') {
-    if (!b) { b = document.createElement('div'); b.id = 'rrBanner'; b.className = 'rrbanner'; b.setAttribute('role', 'status'); document.body.appendChild(b); }
-    b.textContent = `Перемонтаж «${r.title}»: ${Math.round((r.progress || 0) * 100)}%` + (r.notice ? ' · ' + r.notice : '');
+    if (!b) {
+      b = document.createElement('div'); b.id = 'rrBanner'; b.className = 'rrbanner';
+      b.innerHTML = '<span role="status"></span> <button type="button" class="btn sm" data-rrcancel>Отменить</button>';
+      b.querySelector('[data-rrcancel]').onclick = async () => { try { await api().rerender_cancel(); } catch (er) { return; } toast('Отменяю перемонтаж'); poll(); };
+      document.body.appendChild(b);
+    }
+    b.firstChild.textContent = `Перемонтаж «${r.title}»: ${Math.round((r.progress || 0) * 100)}%` + (r.notice ? ' · ' + r.notice : '');
   } else if (b) b.remove();
   if (was === 'running' && r.status === 'done') { toast(r.message || 'Клип перемонтирован'); loadClips(); }
+  if (was === 'running' && r.status === 'cancelled') toast('Перемонтаж отменён, старый клип не тронут');
   if (was === 'running' && r.status === 'error') showError('Перемонтаж не вышел: ' + (r.error || 'ошибка'), { key: 'rerender' });
   if (r.status === 'running') hideError('rerender');
 }
