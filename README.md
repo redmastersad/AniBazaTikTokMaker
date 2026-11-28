@@ -50,11 +50,15 @@ Launch `run_tiktok_ai.bat`. The window has six sections:
   - **💬 Свои субтитры** on an episode: a ready `.ass/.ssa/.srt/.vtt` file is used instead of Whisper speech recognition (signs, songs and notes in fansub `.ass` are skipped; the text is re-drawn in the clip style). A subtitle file with the same name next to the video is picked up automatically; you can also drop it onto the window.
   - **⏱ Таймкоды вручную** on an episode: one clip per line, `12:30 - 13:15 Название` (title optional). By default the AI still looks for its own moments too (repeats of typed pieces are skipped); untick «Нейросеть тоже ищет моменты» to cut only the typed pieces (then, with subtitles turned off in the style, Whisper is skipped too).
   - **Срезать вшитые сабы**: for episodes with subtitles burned into the picture (they would come out mirrored), cuts the bottom band of the frame (20% by default, adjustable in Настройки).
-- **Стиль и шрифты** — live 9:16 preview. Drag the subtitles, the AI title and the logo with the mouse (or arrow keys), pick a font or upload your own, change size, letter spacing, case, colours, outline, shadow, animation and words per screen. TikTok/Shorts button zones are shown. Styles can be saved as presets.
+  - **Умный кадр (следить за лицами)** (on by default): instead of always cropping the centre of the 16:9 picture, the program samples the clip at ~2 fps, finds anime faces (`lbpcascade_animeface.xml` via OpenCV), follows the biggest/most persistent one with a smoothed, speed-limited pan (holds when no face is found, hard step at jump cuts) and moves the 9:16 window accordingly. Falls back to the centre crop when OpenCV is missing or nothing is detected.
+  - **Приглушать музыку под речь** (on by default): the music is sidechain-compressed by the dub voice (it ducks while someone speaks) and fades in/out over the clip. Turn it off for a plain mix (the fades stay).
+- **Стиль и шрифты** — live 9:16 preview. Drag the subtitles, the AI title, the **hook** and the logo with the mouse (or arrow keys), pick a font or upload your own, change size, letter spacing, case, colours, outline, shadow, animation (pop / bounce / slide up / highlight box / karaoke / none, animated in the preview) and words per screen. The **Хук** element is a big text for the first 2.5 s (pop-in), separate from the title; hidden by default, text = `hook` of the moment if present, otherwise the clip title. TikTok/Shorts button zones are shown. Styles can be saved as presets.
 - **Обработка** — progress of transcription, AI search and montage, the moments found by the AI, pause/cancel and a log.
 - **Готовые клипы** — all generated clips with AI titles and scores; select the best ones to delete or publish.
 - **Публикация** — YouTube Shorts upload queue (Chrome robot) with title/description templates (`{название}`, `{тайтл}`, `{серия}`) and visibility.
-- **Настройки** — Whisper model, silence threshold, custom music/logos/fonts.
+- **Настройки** — Whisper model, silence threshold, custom music/logos/fonts, **Кодек** (Авто / NVENC / x264: auto uses `h264_nvenc` preset p5 when this FFmpeg has it and falls back to `libx264` if it is missing or the NVENC run fails) and **Качество** (CRF for x264 / CQ+1 for NVENC, 16–28, default 20).
+
+Tests (no FFmpeg run on media): `python -m pytest tests`.
 
 The previous simple window is still available via `run_old_gui.bat`.
 
