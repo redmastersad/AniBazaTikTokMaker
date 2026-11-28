@@ -55,13 +55,14 @@ def _write_json(path: str, data):
     os.replace(tmp, path)
 
 
-def transcript_path(video_path: str) -> str:
-    return os.path.join(_dir("transcripts"), source_key(video_path) + ".json")
+def transcript_path(video_path: str, whisper_model: str = "") -> str:
+    model = re.sub(r"[^\w.\-]+", "_", whisper_model or "any")[:30]
+    return os.path.join(_dir("transcripts"), f"{source_key(video_path)}_{model}.json")
 
 
-def load_transcript(video_path: str):
-    """Cached Whisper words for this exact file, or None (miss, or the file changed)."""
-    data = _read_json(transcript_path(video_path))
+def load_transcript(video_path: str, whisper_model: str = ""):
+    """Cached Whisper words for this exact file and model, or None (miss, other model, or the file changed)."""
+    data = _read_json(transcript_path(video_path, whisper_model))
     if isinstance(data, dict) and isinstance(data.get("words"), list) and data["words"]:
         return data["words"]
     return None
@@ -70,8 +71,25 @@ def load_transcript(video_path: str):
 def save_transcript(video_path: str, words: list, whisper_model: str = ""):
     if not words:
         return
-    _write_json(transcript_path(video_path),
+    _write_json(transcript_path(video_path, whisper_model),
                 {"path": os.path.abspath(video_path), "whisper_model": whisper_model, "saved": time.time(), "words": words})
+
+
+def cleanup_frames(max_age_days: float = 7.0) -> int:
+    """Deletes review preview frames (_tmp/frames) older than max_age_days. Returns how many were removed."""
+    d = os.path.join(TMP_DIR, "frames")
+    if not os.path.isdir(d):
+        return 0
+    limit, n = time.time() - max_age_days * 86400, 0
+    for fn in os.listdir(d):
+        p = os.path.join(d, fn)
+        try:
+            if os.path.isfile(p) and os.path.getmtime(p) < limit:
+                os.remove(p)
+                n += 1
+        except OSError:
+            pass
+    return n
 
 
 def job_cache_path(video_path: str) -> str:

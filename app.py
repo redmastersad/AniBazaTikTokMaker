@@ -307,13 +307,28 @@ class Jobs:
         return True
 
     def _worker(self):
+        """A job waiting for the user's moment check does not stop the queue: the next episode is transcribed and
+        analysed meanwhile, and confirmed ones render as soon as they are confirmed. Heavy stages (Whisper, the AI
+        model, ffmpeg) take main.HEAVY_LOCK, so only one of them runs at a time."""
+        threads = []
         try:
-            while True:
+            while not self.cancel.is_set():
+                threads = [t for t in threads if t.is_alive()]
                 with self.lock:
                     job = next((j for j in self.items if j["status"] == "queued"), None)
-                if job is None or self.cancel.is_set():
+                    busy = any(j["status"] == "running" for j in self.items)
+                    if job is not None and not busy:
+                        job["status"] = "running"   # claimed
+                if job is None and not threads:
                     break
-                self._run(job)
+                if job is None or busy:
+                    time.sleep(0.3)
+                    continue
+                t = threading.Thread(target=self._run, args=(job,), daemon=True)
+                threads.append(t)
+                t.start()
+            for t in threads:
+                t.join()
         finally:
             with self.lock:
                 self.running = False
@@ -512,6 +527,10 @@ class Api:
         self._media = MediaServer(lambda: self._settings["out_dir"])
         self._frame_sem = threading.Semaphore(2)
         self._rr = {"status": "idle"}  # state of the single running «Перемонтировать»
+        try:
+            review.cleanup_frames(7)
+        except Exception as e:
+            print(f"Не удалось почистить кадры проверки: {e}")
         self._rr_lock = threading.Lock()
 
     # --- boot
@@ -826,8 +845,6 @@ class Api:
 
     def rerender_clip(self, fn, start, end, title):
         """Re-renders one clip (new bounds/title, current style) in the background; progress()["rerender"] shows how it goes."""
-        if self._jobs.running:
-            return {"error": "Идёт нарезка серий. Дождись конца и повтори"}
         out_dir = self._settings["out_dir"]
         fn = os.path.basename(fn or "")
         entry = next((c for c in read_clips_index(out_dir) if c.get("file") == fn), None)
@@ -853,11 +870,11 @@ class Api:
 
         def work():
             try:
-                render_one_clip(entry, out_dir, start, end, title, style=s["style"], options=options, music_path=music_path,
-                                remove_silence=bool(s["remove_silence"]),
-                                on_progress=lambda p: self._rr.update(progress=p),
-                                notice=lambda m: (print(m), self._rr.update(notice=m)))
-                self._rr.update(status="done", progress=1.0)
+                new = render_one_clip(entry, out_dir, start, end, title, style=s["style"], options=options, music_path=music_path,
+                                      remove_silence=bool(s["remove_silence"]),
+                                      on_progress=lambda p: self._rr.update(progress=p),
+                                      notice=lambda m: (print(m), self._rr.update(notice=m)))
+                self._rr.update(status="done", progress=1.0, message=new.get("note", ""), file=new["file"])
             except Exception as e:
                 traceback.print_exc()
                 self._rr.update(status="error", error=str(e)[:300] or "Не получилось")

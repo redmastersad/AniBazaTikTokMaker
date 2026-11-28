@@ -103,11 +103,12 @@ def test_transcript_key_depends_on_path_size_mtime(tmp_path):
 
 
 def test_transcript_cache_hit_and_miss(env):
-    assert review.load_transcript(env.video) is None       # miss: nothing saved
+    assert review.load_transcript(env.video, "large-v3") is None       # miss: nothing saved
     review.save_transcript(env.video, WORDS, "large-v3")
-    assert review.load_transcript(env.video) == WORDS      # hit
-    os.utime(env.video, (1_000_000_000, 1_000_000_000))    # the file changed
-    assert review.load_transcript(env.video) is None       # miss again
+    assert review.load_transcript(env.video, "large-v3") == WORDS      # hit
+    assert review.load_transcript(env.video, "small") is None          # another Whisper model is another key
+    os.utime(env.video, (1_000_000_000, 1_000_000_000))                # the file changed
+    assert review.load_transcript(env.video, "large-v3") is None       # miss again
 
 
 def test_whisper_runs_once_for_the_same_file(env):
@@ -271,7 +272,7 @@ def test_rerender_without_cached_transcript_retranscribes_with_notice(env):
     main.rerender_clip(entry, env.out, 12.0, 30.0, "T", notice=notes.append)
     assert env.transcribe.call_count == 1
     assert notes and "заново" in notes[0]
-    assert review.load_transcript(env.video) is not None   # and now it is cached
+    assert review.load_transcript(env.video, "large-v3") is not None   # and now it is cached
 
 
 def test_rerender_finds_source_through_job_cache_and_reports_missing(env):
@@ -354,9 +355,6 @@ def test_api_review_submit_and_skip_use_the_gate(api):
 
 
 def test_api_rerender_refused_while_jobs_run_or_for_legacy_clip(api):
-    api._jobs.running = True
-    assert "error" in api.rerender_clip("a.mp4", 1, 20, "t")
-    api._jobs.running = False
     assert "error" in api.rerender_clip("a.mp4", 1, 20, "t")            # no clips.json entry
     main.write_clips_index(api._settings["out_dir"], [{"file": "a.mp4", "title": "t"}])
     assert "error" in api.rerender_clip("a.mp4", 20, 1, "t")            # end before start
@@ -384,3 +382,146 @@ def test_media_server_serves_range_and_blocks_foreign_paths(tmp_path):
             assert ei.value.code == 404
     finally:
         srv.stop()
+
+
+# ------------------------------------------------------------------ one heavy stage at a time, several episodes in flight
+def test_heavy_stages_never_overlap_between_threads(env, tmp_path):
+    video2 = tmp_path / "Show - 06.mkv"
+    video2.write_bytes(b"y" * 50)
+    state = {"now": 0, "max": 0}
+    lock = threading.Lock()
+
+    def slow(*a, **kw):
+        with lock:
+            state["now"] += 1
+            state["max"] = max(state["max"], state["now"])
+        time.sleep(0.05)
+        with lock:
+            state["now"] -= 1
+
+    real_format = env.format.side_effect
+
+    def fmt(*a, **kw):
+        slow()
+        return real_format(*a, **kw)
+
+    def tr(*a, **kw):
+        slow()
+        return ("t", [dict(w) for w in WORDS])
+
+    def fnd(*a, **kw):
+        slow()
+        return [dict(h) for h in AI]
+    env.format.side_effect, env.transcribe.side_effect, env.find.side_effect = fmt, tr, fnd
+    ts = [run_in_thread(main.process_video, v, env.out, options={"review_moments": False}) for v in (env.video, str(video2))]
+    for t, box in ts:
+        t.join(10)
+        assert "error" not in box, box
+    assert state["max"] == 1
+
+
+def _load_app():
+    saved = (sys.stdout, sys.stderr, os.getcwd())
+    try:
+        import app
+    finally:
+        sys.stdout, sys.stderr = saved[0], saved[1]
+        os.chdir(saved[2])
+    return app
+
+
+def test_review_does_not_block_the_queue(env, tmp_path, monkeypatch):
+    app = _load_app()
+    v2 = tmp_path / "Show - 06.mkv"
+    v2.write_bytes(b"z" * 20)
+    monkeypatch.setattr(app, "probe_duration", lambda p: 1400.0)
+    monkeypatch.setattr(app, "grab_frame", lambda *a, **k: None)
+    seen = []
+
+    def fake_process(path, out, **kw):
+        seen.append(os.path.basename(path))
+        kw["on_review"]([dict(h) for h in AI], [])       # the real handler: running -> review -> running
+        return []
+    monkeypatch.setattr(app, "process_video", fake_process)
+    settings = {"music": "", "remove_silence": True, "ollama_model": "m", "style": {}, "out_dir": env.out}
+    jobs = app.Jobs(mock.Mock(_settings=settings))
+    assert jobs.add([env.video, str(v2)]) == 2
+    j1, j2 = jobs.items
+    assert jobs.start()
+    assert wait_for(lambda: j1["status"] == "review" and j2["status"] == "review")   # 2nd episode analysed while 1st waits
+    assert seen == ["Show - 05.mkv", "Show - 06.mkv"] and set(jobs.gates) == {j1["id"], j2["id"]}
+    jobs.gates[j1["id"]].submit([{"id": 0, "include": True, "title": "A", "start": 10, "end": 40}])
+    assert wait_for(lambda: j1["status"] in ("done", "empty"))
+    assert j2["status"] == "review" and jobs.running           # the other one still waits for its owner
+    jobs.gates[j2["id"]].skip()
+    assert wait_for(lambda: j2["status"] == "skipped" and not jobs.running)
+
+
+# ------------------------------------------------------------------ busy files on Windows
+def test_rerender_retries_a_busy_file(env, monkeypatch):
+    entry = _make_clip(env)
+    review.save_job_cache(env.video, WORDS, AI, "s", "done")
+    monkeypatch.setattr(main, "REPLACE_PAUSE", 0)
+    real, fails = os.replace, {"n": 2}
+
+    def flaky(src, dst):
+        if fails["n"] > 0:
+            fails["n"] -= 1
+            raise PermissionError(32, "in use")
+        return real(src, dst)
+    monkeypatch.setattr(main.os, "replace", flaky)
+    new = main.rerender_clip(entry, env.out, 12.0, 30.0, "T")
+    assert new["file"] == "Старый.mp4" and "note" not in new
+    assert open(os.path.join(env.out, "Старый.mp4"), "rb").read() == b"rendered"
+
+
+def test_rerender_keeps_old_file_and_saves_new_next_to_it_when_stuck(env, monkeypatch):
+    entry = _make_clip(env)
+    review.save_job_cache(env.video, WORDS, AI, "s", "done")
+    monkeypatch.setattr(main, "REPLACE_PAUSE", 0)
+    real = os.replace
+
+    def busy(src, dst):
+        if os.path.basename(dst) == "Старый.mp4":
+            raise PermissionError(32, "in use")
+        return real(src, dst)
+    monkeypatch.setattr(main.os, "replace", busy)
+    notes = []
+    new = main.rerender_clip(entry, env.out, 12.0, 30.0, "Новое", notice=notes.append)
+    assert new["file"] == "Старый_новый.mp4" and "Старый_новый.mp4" in new["note"] and notes
+    assert open(os.path.join(env.out, "Старый.mp4"), "rb").read() == b"old"              # untouched
+    assert open(os.path.join(env.out, "Старый_новый.mp4"), "rb").read() == b"rendered"
+    assert not os.path.exists(os.path.join(env.out, "Старый.mp4.part"))
+    files = [c["file"] for c in main.read_clips_index(env.out)]
+    assert files == ["Другой.mp4", "Старый_новый.mp4"]                                    # entry points at the new file
+    # a second stuck re-render overwrites the «_новый» file instead of adding a twin entry
+    entry2 = main.read_clips_index(env.out)[1]
+    entry2["file"] = "Старый.mp4"
+    main.rerender_clip(entry2, env.out, 13.0, 30.0, "Ещё")
+    assert [c["file"] for c in main.read_clips_index(env.out)].count("Старый_новый.mp4") == 1
+
+
+def test_media_server_does_not_keep_the_file_open(tmp_path):
+    f = tmp_path / "c.mp4"
+    f.write_bytes(b"a" * 1000)
+    srv = media_server.MediaServer(lambda: str(tmp_path))
+    try:
+        with urllib.request.urlopen(srv.url_for("c.mp4")) as r:
+            r.read()
+        (tmp_path / "n.tmp").write_bytes(b"b")
+        os.replace(tmp_path / "n.tmp", f)               # fails on Windows if the server still holds the handle
+        assert f.read_bytes() == b"b"
+    finally:
+        srv.stop()
+
+
+def test_cleanup_frames_removes_only_old_files(env):
+    d = os.path.join(review.TMP_DIR, "frames")
+    os.makedirs(d)
+    old, new = os.path.join(d, "old.jpg"), os.path.join(d, "new.jpg")
+    for p in (old, new):
+        open(p, "wb").write(b"x")
+    ago = time.time() - 8 * 86400
+    os.utime(old, (ago, ago))
+    assert review.cleanup_frames(7) == 1
+    assert not os.path.exists(old) and os.path.exists(new)

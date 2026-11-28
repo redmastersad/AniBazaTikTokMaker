@@ -107,16 +107,18 @@ class MediaServer:
                     if head or not length:
                         return
                     try:
-                        with open(path, "rb") as f:
-                            f.seek(start)
-                            left = length
-                            while left > 0:
+                        # the file is opened per chunk and closed at once: a re-render (os.replace) never waits for a player
+                        pos, left = start, length
+                        while left > 0:
+                            with open(path, "rb") as f:
+                                f.seek(pos)
                                 buf = f.read(min(CHUNK, left))
-                                if not buf:
-                                    break
-                                self.wfile.write(buf)
-                                left -= len(buf)
-                    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                            if not buf:
+                                break
+                            self.wfile.write(buf)
+                            pos += len(buf)
+                            left -= len(buf)
+                    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
                         pass  # the player seeked away or was closed
 
             self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)

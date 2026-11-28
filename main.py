@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import re
@@ -87,6 +88,33 @@ def write_clips_index(output_dir: str, items: list):
     os.replace(tmp, path)
 
 
+HEAVY_LOCK = threading.Lock()  # one GPU/CPU-heavy stage at a time: Whisper, the AI model, ffmpeg (jobs and re-renders)
+REPLACE_TRIES, REPLACE_PAUSE = 6, 0.7
+
+
+@contextlib.contextmanager
+def heavy(cancel=None):
+    while not HEAVY_LOCK.acquire(timeout=0.3):
+        if cancel is not None and cancel.is_set():
+            raise Cancelled()
+    try:
+        yield
+    finally:
+        HEAVY_LOCK.release()
+
+
+def replace_with_retry(src: str, dst: str) -> bool:
+    """os.replace that waits for a file held by a player / the upload / the video server (Windows). False if it never opened up."""
+    for n in range(REPLACE_TRIES):
+        try:
+            os.replace(src, dst)
+            return True
+        except PermissionError:
+            if n < REPLACE_TRIES - 1:
+                time.sleep(REPLACE_PAUSE)
+    return False
+
+
 def update_clips_index(output_dir: str, fn):
     """Atomic read-modify-write of clips.json: fn(list) returns the new list."""
     with CLIPS_LOCK:
@@ -116,9 +144,11 @@ def unique_output_path(output_dir: str, title: str, i: int = 0) -> str:
 
 def render_clip(video_path: str, final_output_path: str, words_data: list, h: dict, st: dict, opts: dict, *,
                 logo_path=None, music_path=None, remove_silence: bool = True, tmp_dir: str, tag: str = "0",
-                cancel=None, on_progress=None) -> list:
+                cancel=None, on_progress=None, side_ok: bool = False, out: dict | None = None) -> list:
     """Subtitles + one ffmpeg pass for one moment `h`. Writes to <file>.part and moves it over the target
-    (an existing file is replaced). Returns the subclips (their length is the clip duration)."""
+    (an existing file is replaced, with retries). If the target stays busy and side_ok, the new clip is saved next
+    to it as <name>_новый.mp4, the old file is untouched, and out["path"] says where the result is.
+    Returns the subclips (their length is the clip duration)."""
     ass_path = os.path.join(tmp_dir, f"subs_{os.getpid()}_{tag}.ass")
     subclips = get_subclips(words_data, h['start'], h['end'], max_silence=float(opts["silence_gap"]),
                             remove_silence=remove_silence)
@@ -130,7 +160,16 @@ def render_clip(video_path: str, final_output_path: str, words_data: list, h: di
                      mirror=bool(opts["mirror"]), filters=bool(opts["filters"]),
                      crop_bottom=float(opts["hardsub_band"]) / 100 if opts.get("cut_hardsubs") else 0.0, cancel=cancel,
                      on_progress=on_progress)
-        os.replace(part_path, final_output_path)
+        if out is not None:
+            out["path"] = final_output_path
+        if not replace_with_retry(part_path, final_output_path):
+            if not side_ok:
+                raise PermissionError(f"Файл {os.path.basename(final_output_path)} занят другой программой")
+            side = os.path.splitext(final_output_path)[0] + "_новый.mp4"
+            if not replace_with_retry(part_path, side):
+                raise PermissionError("Старый клип и «_новый» файл заняты другой программой. Закрой плеер и повтори")
+            if out is not None:
+                out["path"] = side
     except BaseException:
         if os.path.exists(part_path):
             try:
@@ -192,7 +231,7 @@ def rerender_clip(entry: dict, output_dir: str, start: float, end: float, title:
     cached = review.load_job_cache(video_path)
     words_data = (cached or {}).get("words_data")  # already cleaned by process_video (or built from subtitles)
     if not words_data:
-        words_data = review.load_transcript(video_path)
+        words_data = review.load_transcript(video_path, opts["whisper_model"])
         if words_data:
             words_data = clean_words(words_data)
     if not words_data and not (cached and cached.get("words_data") == []):  # [] = a manual-timecodes run without subtitles
@@ -200,20 +239,29 @@ def rerender_clip(entry: dict, output_dir: str, start: float, end: float, title:
             words_data = subtitles_to_words(opts["subs_file"])
         else:
             say("Расшифровки этой серии нет в кэше: распознаю речь заново, это займёт время")
-            _, words_data = transcribe_video(video_path, model_size=opts["whisper_model"], cancel=cancel)
+            with heavy(cancel):
+                _, words_data = transcribe_video(video_path, model_size=opts["whisper_model"], cancel=cancel)
             review.save_transcript(video_path, words_data, opts["whisper_model"])
         words_data = clean_words(words_data)
     tmp_dir = os.path.join(APP_DIR, "_tmp")
     os.makedirs(tmp_dir, exist_ok=True)
     h = {"start": float(start), "end": float(end), "title": title, "overlay": title,
          "explanation": entry.get("why", ""), "category": entry.get("category", ""), "score": entry.get("score", 3)}
-    subclips = render_clip(video_path, target, words_data, h, st, opts, logo_path=resolve_logo(st), music_path=music_path,
-                           remove_silence=remove_silence, tmp_dir=tmp_dir, tag="re", cancel=cancel, on_progress=on_progress)
+    res = {}
+    with heavy(cancel):
+        subclips = render_clip(video_path, target, words_data, h, st, opts, logo_path=resolve_logo(st), music_path=music_path,
+                               remove_silence=remove_silence, tmp_dir=tmp_dir, tag="re", cancel=cancel,
+                               on_progress=on_progress, side_ok=True, out=res)
+    final = res.get("path") or target
     new = dict(entry)
-    new.update(make_entry(target, h, subclips, video_path, entry.get("show", ""), entry.get("episode", "")))
+    new.update(make_entry(final, h, subclips, video_path, entry.get("show", ""), entry.get("episode", "")))
+    if final != target:
+        new["note"] = f"Старый файл был занят: новый клип сохранён как «{os.path.basename(final)}», старый не тронут"
+        say(new["note"])
     new["created"] = entry.get("created", new["created"])
     new["rerendered"] = time.time()
     def _replace(items):
+        items = [c for c in items if c.get("file") != new["file"] or c.get("file") == fn]  # no twin of a «_новый» file
         out = [new if c.get("file") == fn else c for c in items]
         return out if any(c.get("file") == fn for c in items) else out + [new]
     update_clips_index(output_dir, _replace)
@@ -252,13 +300,14 @@ def process_video(video_path: str, output_dir: str, logo_path: str = None, music
         print("Manual timecodes and no subtitles: skipping Whisper")
         words_data = []
     else:
-        words_data = review.load_transcript(video_path)  # same file (path+size+mtime): never run Whisper twice
+        words_data = review.load_transcript(video_path, opts["whisper_model"])  # same file + model: never run Whisper twice
         if words_data:
             print("Расшифровка взята из кэша, Whisper не запускаю")
         else:
-            _, words_data = transcribe_video(
-                video_path, model_size=opts["whisper_model"],
-                on_progress=lambda p: emit("step", {"step": 0, "progress": p}), cancel=cancel)
+            with heavy(cancel):
+                _, words_data = transcribe_video(
+                    video_path, model_size=opts["whisper_model"],
+                    on_progress=lambda p: emit("step", {"step": 0, "progress": p}), cancel=cancel)
             review.save_transcript(video_path, words_data, opts["whisper_model"])
     emit("step", {"step": 0, "progress": 1, "words": len(words_data)})
     _wait_if_paused(pause, cancel)
@@ -285,10 +334,11 @@ def process_video(video_path: str, output_dir: str, logo_path: str = None, music
             "explanation": "Таймкоды вручную", "category": "manual", "score": 5,
         } for n, m in enumerate(manual_moments, 1)]
     if not only_manual and not reused:
-        ai = find_highlights(words_data, model_name=ai_model, categories=opts["categories"],
-                             min_len=opts["clip_min"], max_len=opts["clip_max"], max_clips=opts["max_clips"],
-                             video_path=video_path, report_path=report, cancel=cancel,
-                             on_progress=lambda p: emit("step", {"step": 1, "progress": p}))
+        with heavy(cancel):
+            ai = find_highlights(words_data, model_name=ai_model, categories=opts["categories"],
+                                 min_len=opts["clip_min"], max_len=opts["clip_max"], max_clips=opts["max_clips"],
+                                 video_path=video_path, report_path=report, cancel=cancel,
+                                 on_progress=lambda p: emit("step", {"step": 1, "progress": p}))
         # skip AI moments that mostly repeat a typed one
         for h in ai or []:
             if not any(min(h["end"], m["end"]) - max(h["start"], m["start"]) > 0.5 * (h["end"] - h["start"])
@@ -330,9 +380,10 @@ def process_video(video_path: str, output_dir: str, logo_path: str = None, music
             emit("step", {"step": 2, "progress": (i + p) / len(highlights)})
 
         final_output_path = unique_output_path(output_dir, h['title'], i)
-        subclips = render_clip(video_path, final_output_path, words_data, h, st, opts, logo_path=logo_path,
-                               music_path=music_path, remove_silence=remove_silence, tmp_dir=tmp_dir, tag=str(i),
-                               cancel=cancel, on_progress=_clip_progress)
+        with heavy(cancel):
+            subclips = render_clip(video_path, final_output_path, words_data, h, st, opts, logo_path=logo_path,
+                                   music_path=music_path, remove_silence=remove_silence, tmp_dir=tmp_dir, tag=str(i),
+                                   cancel=cancel, on_progress=_clip_progress)
         entry = make_entry(final_output_path, h, subclips, video_path, show, episode)
         update_clips_index(output_dir, lambda items: items + [entry])
 

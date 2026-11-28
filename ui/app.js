@@ -206,7 +206,8 @@ async function checkUpdate() {
 function renderBadges() {
   const jobs = S.prog.jobs, q = jobs.filter(j => j.status === 'queued').length;
   $('#bQueue').textContent = q && !S.prog.running ? q : '';
-  $('#bRun').textContent = S.prog.running ? (S.prog.paused ? '❚❚' : jobs.filter(j => j.status === 'queued' || j.status === 'running').length) : '';
+  const nrev = jobs.filter(j => j.status === 'review').length;
+  $('#bRun').textContent = nrev ? `${nrev} ${plural(nrev, 'ждёт', 'ждут', 'ждут')} проверки` : S.prog.running ? (S.prog.paused ? '❚❚' : jobs.filter(j => j.status === 'queued' || j.status === 'running').length) : '';
   $('#bClips').textContent = S.clips.length || '';
   const u = (S.prog.uploads.items || []).filter(x => x.status === 'queued' || x.status === 'running').length;
   $('#bUp').textContent = u || '';
@@ -895,7 +896,7 @@ function reviewScreen() {
 }
 function mountReview(j) {
   $('#s-run').innerHTML = `<div id="rvRoot" class="rvroot">
-    <div class="head"><div><h1>Проверка моментов</h1><div class="sub">${esc(epName(j))} · ИИ нашёл ${S.rv.moments.length} ${plural(S.rv.moments.length, 'момент', 'момента', 'моментов')}. Поправь границы и названия, сними лишнее</div></div>
+    <div class="head"><div><h1>Проверка моментов</h1><div class="sub">${esc(epName(j))} · ИИ нашёл ${S.rv.moments.length} ${plural(S.rv.moments.length, 'момент', 'момента', 'моментов')}. Поправь границы и названия, сними лишнее${S.prog.jobs.filter(x => x.status === 'review').length > 1 ? ' · другие серии тоже ждут проверки' : ''}</div></div>
       <div style="display:flex;gap:10px"><button class="btn danger" data-act="cancel">✕ Отменить</button></div></div>
     <div class="rvlist scroll" id="rvList"></div>
     <div class="rvbar"><button class="btn" data-rv="add">＋ Добавить момент</button><span class="mute small" id="rvSum"></span><span style="flex:1"></span>
@@ -1100,7 +1101,7 @@ function rerenderWatch(p) {
     if (!b) { b = document.createElement('div'); b.id = 'rrBanner'; b.className = 'rrbanner'; document.body.appendChild(b); }
     b.textContent = `Перемонтаж «${r.title}»: ${Math.round((r.progress || 0) * 100)}%` + (r.notice ? ' · ' + r.notice : '');
   } else if (b) b.remove();
-  if (was === 'running' && r.status === 'done') { toast('Клип перемонтирован'); loadClips(); }
+  if (was === 'running' && r.status === 'done') { toast(r.message || 'Клип перемонтирован'); loadClips(); }
   if (was === 'running' && r.status === 'error') toast('Перемонтаж не вышел: ' + (r.error || 'ошибка'));
 }
 function extraWatch(p) { reviewWatch(p); rerenderWatch(p); }
