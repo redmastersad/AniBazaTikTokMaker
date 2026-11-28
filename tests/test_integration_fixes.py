@@ -30,6 +30,16 @@ def test_rerender_of_a_clip_without_subtitles_renders_with_empty_words(env):
     assert new["file"] == "Старый.mp4"
 
 
+def test_rerender_keeps_an_empty_overlay_unless_the_title_changes(env):
+    entry = dict(_make_clip(env), title="Свой момент", overlay="")      # untitled own moment
+    review.save_job_cache(env.video, WORDS, AI, "sig", "done")
+    first = main.rerender_clip(entry, env.out, 12.0, 30.0, "Свой момент")
+    assert env.ass.call_args.kwargs["title"] == ""                     # nothing burned in
+    assert first["overlay"] == ""
+    main.rerender_clip(first, env.out, 12.0, 30.0, "Новое имя")
+    assert env.ass.call_args.kwargs["title"] == "Новое имя"            # a changed title is shown
+
+
 # ------------------------------------------------------------------ updater
 def test_git_worktree_with_a_dot_git_file_is_a_developer_copy(tmp_path, monkeypatch):
     (tmp_path / ".git").write_text("gitdir: /somewhere/.git/worktrees/x")     # in a worktree .git is a file

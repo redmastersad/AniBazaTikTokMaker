@@ -205,6 +205,7 @@ def make_entry(final_output_path: str, h: dict, subclips: list, video_path: str,
     return {
         "file": os.path.basename(final_output_path),
         "title": h['title'],
+        "overlay": h.get("overlay", h['title']),   # text burned into the video ("" = nothing, e.g. an untitled own moment)
         "why": h.get("explanation", ""),
         "category": h.get("category", ""),
         "score": h.get("score", 3),
@@ -240,7 +241,10 @@ def rerender_clip(entry: dict, output_dir: str, start: float, end: float, title:
         video_path = review.find_source_path(entry.get("source", "")) or ""
     if not os.path.isfile(video_path):
         raise FileNotFoundError(f"Не нашёл исходную серию «{entry.get('source') or '?'}». Добавь её в очередь, чтобы программа запомнила путь")
-    title = (title or "").strip() or entry.get("title") or "Клип"
+    old_title = entry.get("title") or ""
+    title = (title or "").strip() or old_title or "Клип"
+    # keep what was burned in before (an untitled own moment has no on-screen title) unless the title was changed
+    overlay = title if title != old_title else entry.get("overlay", title)
     if end - start < review.MIN_CLIP:
         raise ValueError("Конец должен быть позже начала")
     cached = review.load_job_cache(video_path)
@@ -262,7 +266,7 @@ def rerender_clip(entry: dict, output_dir: str, start: float, end: float, title:
         words_data = []
     tmp_dir = os.path.join(APP_DIR, "_tmp")
     os.makedirs(tmp_dir, exist_ok=True)
-    h = {"start": float(start), "end": float(end), "title": title, "overlay": title,
+    h = {"start": float(start), "end": float(end), "title": title, "overlay": overlay,
          "explanation": entry.get("why", ""), "category": entry.get("category", ""), "score": entry.get("score", 3)}
     res = {}
     with heavy(cancel):
