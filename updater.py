@@ -23,9 +23,11 @@ VERSION_FILE = os.path.join(APP_DIR, "version.txt")
 UA = {"User-Agent": "AniBaza-TikTok-Studio-updater"}
 
 # never written by the updater even if the repository has them
-SKIP_PREFIXES = ("venv/", "env/", "output/", "_tmp/", "_webview/", "youtube_profile/", ".git/")
+SKIP_PREFIXES = ("venv/", "env/", "output/", "_tmp/", "_webview/", "youtube_profile/", ".git/",
+                 "tests/", ".github/")
 SKIP_FILES = {"settings.json", "presets.json", "uploads.json", ".env", "version.txt",
-              "tiktok_config.json", "tiktok_token.json", "tiktok_queue.json", "channel_name.txt"}
+              "tiktok_config.json", "tiktok_token.json", "tiktok_queue.json", "channel_name.txt",
+              "requirements-dev.txt"}
 
 
 def local_version() -> str:
