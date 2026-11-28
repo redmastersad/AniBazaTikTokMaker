@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import threading
 
@@ -8,6 +9,7 @@ import ffmpeg
 
 import nowindow  # noqa: F401
 
+import smartcrop
 from style import FONTS_DIR
 
 
@@ -55,10 +57,90 @@ def run_ffmpeg(stream, cancel: threading.Event | None = None, on_time=None):
         raise RuntimeError(f"FFmpeg failed: {err[-500:] or proc.returncode}")
 
 
+_ENCODERS: set | None = None
+
+
+def available_encoders(refresh: bool = False) -> set:
+    """Names of the video encoders this ffmpeg build lists (`ffmpeg -encoders`), checked once and cached."""
+    global _ENCODERS
+    if _ENCODERS is None or refresh:
+        try:
+            r = subprocess.run(["ffmpeg", "-hide_banner", "-encoders"], capture_output=True, timeout=20,
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            text = (r.stdout or b"").decode("utf-8", "ignore") if isinstance(r.stdout, (bytes, bytearray)) else str(r.stdout or "")
+            _ENCODERS = {m.group(1) for m in re.finditer(r"^\s*V\S*\s+(\S+)", text, re.M)}
+        except Exception as e:
+            print(f"Could not list ffmpeg encoders: {e}")
+            _ENCODERS = set()
+    return _ENCODERS
+
+
+def pick_encoder(pref: str = "auto", encoders: set | None = None) -> str:
+    """'auto' / 'nvenc' / 'x264' -> 'h264_nvenc' or 'libx264'. NVENC only when ffmpeg actually has it."""
+    pref = (pref or "auto").lower()
+    have = available_encoders() if encoders is None else encoders
+    if pref in ("auto", "nvenc") and "h264_nvenc" in have:
+        return "h264_nvenc"
+    return "libx264"
+
+
+def encoder_args(encoder: str, quality: int = 20) -> dict:
+    """ffmpeg-python output kwargs. `quality` is CRF for x264 and (quality + 1) as CQ for NVENC."""
+    q = max(16, min(28, int(quality)))
+    if encoder == "h264_nvenc":
+        return dict(vcodec="h264_nvenc", preset="p5", rc="vbr", cq=q + 1, **{"b:v": 0, "profile:v": "high"})
+    return dict(vcodec="libx264", preset="medium", crf=q)
+
+
+def encode_with_fallback(make_out, run, codec: str = "auto", quality: int = 20, encoders: set | None = None):
+    """make_out(kwargs) -> ffmpeg output node, run(node) executes it. If NVENC was chosen and the run fails
+    (no GPU / old driver / session limit) the clip is encoded again with libx264. Cancelled is never retried."""
+    enc = pick_encoder(codec, encoders)
+    try:
+        run(make_out(encoder_args(enc, quality)))
+        return enc
+    except Cancelled:
+        raise
+    except Exception as e:
+        if enc != "h264_nvenc":
+            raise
+        print(f"NVENC failed ({str(e)[:200]}), retrying with libx264")
+        run(make_out(encoder_args("libx264", quality)))
+        return "libx264"
+
+
+def music_fades(total: float, fade_in: float = 1.5, fade_out: float = 2.5) -> tuple[float, float, float]:
+    """(fade-in length, fade-out length, fade-out start) for a clip of `total` seconds (short clips fade shorter)."""
+    fi = round(max(0.0, min(fade_in, total / 4)), 2)
+    fo = round(max(0.0, min(fade_out, total / 3)), 2)
+    return fi, fo, round(max(0.0, total - fo), 2)
+
+
+def mix_music(speech, music_path: str, total: float, volume_db: float = -16.0, duck: bool = True):
+    """Speech + looped background music. The music is trimmed to the clip length, faded in/out and, with `duck`,
+    pushed down by sidechaincompress whenever the dub voice is speaking (the speech is the sidechain)."""
+    music = (ffmpeg.input(music_path, stream_loop=-1).audio
+             .filter('volume', f'{volume_db}dB')
+             .filter('atrim', duration=f'{total:.2f}')
+             .filter('asetpts', 'PTS-STARTPTS'))
+    fi, fo, fo_start = music_fades(total)
+    if fi > 0:
+        music = music.filter('afade', t='in', st=0, d=fi)
+    if fo > 0:
+        music = music.filter('afade', t='out', st=fo_start, d=fo)
+    if duck:
+        sp = speech.filter_multi_output('asplit')
+        speech = sp[0]
+        music = ffmpeg.filter([music, sp[1]], 'sidechaincompress', threshold=0.04, ratio=8, attack=15,
+                              release=450, makeup=1)
+    return ffmpeg.filter([speech, music], 'amix', inputs=2, duration='first', dropout_transition=2)
+
+
 def format_video(video_path: str, output_path: str, subclips: list, logo_path: str = None, music_path: str = None,
                  ass_path: str | None = None, logo_box: dict | None = None, music_volume_db: float = -16.0,
                  mirror: bool = True, filters: bool = True, cancel: threading.Event | None = None,
-                 on_progress=None, crop_bottom: float = 0.0):
+                 on_progress=None, crop_bottom: float = 0.0,
+                 smart_crop: bool = True, duck_music: bool = True, codec: str = "auto", quality: int = 20):
     """
     Creates a 9:16 vertical clip in ONE ffmpeg pass: concatenated subclips (jump cuts), the original
     16:9 picture centred over a blurred copy, optional logo, background music and burned-in .ass
@@ -108,9 +190,15 @@ def format_video(video_path: str, output_path: str, subclips: list, logo_path: s
 
     fg_h = int(target_h * 0.65)
     fg_h -= fg_h % 2
-    fg = (split[1]
-          .filter('scale', -1, fg_h)
-          .filter('crop', target_w, fg_h))
+    fg = split[1].filter('scale', -1, fg_h)
+    keys = None
+    if smart_crop:
+        keys = smartcrop.plan_crop(video_path, subclips, mirror=mirror, cancel=cancel)
+        print("Smart crop: " + (f"following faces, {len(keys)} keyframes" if keys else "no faces found, centre crop"))
+    if keys:
+        fg = fg.filter('crop', target_w, fg_h, x=smartcrop.crop_x_expr(keys), y=0)
+    else:
+        fg = fg.filter('crop', target_w, fg_h)
 
     video = ffmpeg.overlay(bg, fg, x='(main_w-overlay_w)/2', y='(main_h-overlay_h)/2')
 
@@ -126,16 +214,20 @@ def format_video(video_path: str, output_path: str, subclips: list, logo_path: s
     if ass_path and os.path.exists(ass_path):
         video = video.filter('ass', _rel_for_filter(ass_path), fontsdir=_rel_for_filter(FONTS_DIR))
 
-    if music_path and os.path.exists(music_path):
-        bg_music = ffmpeg.input(music_path, stream_loop=-1).audio.filter('volume', f'{music_volume_db}dB')
-        audio = ffmpeg.filter([audio, bg_music], 'amix', inputs=2, duration='first', dropout_transition=2)
-
     total = sum(e - s for s, e in subclips) or 1.0
-    out = ffmpeg.output(video, audio, output_path, format='mp4', vcodec='libx264', acodec='aac', preset='medium', crf=20,
-                        pix_fmt='yuv420p', movflags='+faststart')
-    run_ffmpeg(out, cancel=cancel,
-               on_time=(lambda t: on_progress(min(1.0, t / total))) if on_progress else None)
-    print(f"Clip saved to {output_path}")
+    if music_path and os.path.exists(music_path):
+        audio = mix_music(audio, music_path, total, music_volume_db, duck=duck_music)
+
+    def make_out(enc_kwargs):
+        return ffmpeg.output(video, audio, output_path, format='mp4', acodec='aac', pix_fmt='yuv420p',
+                             movflags='+faststart', **enc_kwargs)
+
+    enc = encode_with_fallback(
+        make_out,
+        lambda out: run_ffmpeg(out, cancel=cancel,
+                               on_time=(lambda t: on_progress(min(1.0, t / total))) if on_progress else None),
+        codec=codec, quality=quality)
+    print(f"Clip saved to {output_path} ({enc})")
 
 
 def grab_frame(video_path: str, out_jpg: str, at: float | None = None, height: int = 360) -> str | None:
