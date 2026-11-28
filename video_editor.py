@@ -75,12 +75,32 @@ def available_encoders(refresh: bool = False) -> set:
     return _ENCODERS
 
 
+_NVENC_OK: bool | None = None   # None = not probed yet; False after a failed probe or a failed NVENC run
+
+
+def nvenc_works() -> bool:
+    """One cheap probe per process: encode 0.1 s of a synthetic frame with h264_nvenc (no real media)."""
+    global _NVENC_OK
+    if _NVENC_OK is None:
+        try:
+            r = subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
+                                "color=s=256x256:d=0.1", "-c:v", "h264_nvenc", "-f", "null", "-"],
+                               capture_output=True, timeout=30,
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            _NVENC_OK = r.returncode == 0
+        except Exception:
+            _NVENC_OK = False
+    return _NVENC_OK
+
+
 def pick_encoder(pref: str = "auto", encoders: set | None = None) -> str:
-    """'auto' / 'nvenc' / 'x264' -> 'h264_nvenc' or 'libx264'. NVENC only when ffmpeg actually has it."""
+    """'auto' / 'nvenc' / 'x264' -> 'h264_nvenc' or 'libx264'. NVENC only when ffmpeg has it, a probe encode
+    works (skipped when `encoders` is given explicitly) and it has not already failed in this process."""
     pref = (pref or "auto").lower()
-    have = available_encoders() if encoders is None else encoders
-    if pref in ("auto", "nvenc") and "h264_nvenc" in have:
-        return "h264_nvenc"
+    if pref in ("auto", "nvenc") and _NVENC_OK is not False:
+        have = available_encoders() if encoders is None else encoders
+        if "h264_nvenc" in have and (encoders is not None or nvenc_works()):
+            return "h264_nvenc"
     return "libx264"
 
 
@@ -104,6 +124,8 @@ def encode_with_fallback(make_out, run, codec: str = "auto", quality: int = 20, 
     except Exception as e:
         if enc != "h264_nvenc":
             raise
+        global _NVENC_OK
+        _NVENC_OK = False                      # remember: the next clips go straight to x264
         print(f"NVENC failed ({str(e)[:200]}), retrying with libx264")
         run(make_out(encoder_args("libx264", quality)))
         return "libx264"

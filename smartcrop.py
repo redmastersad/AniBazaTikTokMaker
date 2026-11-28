@@ -16,7 +16,6 @@ CASCADE_FILE = os.path.join(APP_DIR, "lbpcascade_animeface.xml")
 
 SAMPLE_FPS = 2.0
 MAX_KEYS = 30          # keyframes over the whole clip (keeps the filter expression short)
-STEP_GAP = 0.04        # seconds: a jump cut between two subclips is a near-vertical step
 
 
 # ---------------------------------------------------------------- path maths (pure python)
@@ -109,8 +108,6 @@ def build_keyframes(paths: list[list[float]], durations: list[float], dt: float 
                     pts[0] = (offset, pts[0][1])
             else:
                 pts = [(offset, 0.5), (offset + dur, 0.5)]
-            if keys:                                     # hard cut: jump instead of a slow pan across the cut
-                keys.append((max(keys[-1][0], pts[0][0] - STEP_GAP), keys[-1][1]))
             keys.extend(pts)
             offset += dur
         keys = _dedupe(keys)

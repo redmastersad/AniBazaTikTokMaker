@@ -183,7 +183,8 @@ def test_encoder_args():
     assert ve.encoder_args("libx264", 3)["crf"] == 16
 
 
-def test_encode_falls_back_to_x264_when_nvenc_run_fails():
+def test_encode_falls_back_to_x264_when_nvenc_run_fails(monkeypatch):
+    monkeypatch.setattr(ve, "_NVENC_OK", None)
     used = []
 
     def make_out(kw):
@@ -298,6 +299,7 @@ def test_format_video_full_graph_with_mocks(monkeypatch, tmp_path):
     monkeypatch.setattr(ve.ffmpeg, "probe", lambda p: {"streams": [{"codec_type": "video", "height": 1080}]})
     monkeypatch.setattr(ve.smartcrop, "plan_crop", lambda *a, **k: [(0.0, 0.3), (4.0, 0.7)])
     monkeypatch.setattr(ve, "available_encoders", lambda refresh=False: {"libx264", "h264_nvenc"})
+    monkeypatch.setattr(ve, "_NVENC_OK", True)   # skip the real probe
 
     def fake_run(out, cancel=None, on_time=None):
         captured.append(" ".join(out.get_args()))
@@ -310,3 +312,32 @@ def test_format_video_full_graph_with_mocks(monkeypatch, tmp_path):
     g = captured[1]
     assert "crop=1080:1248:x=clip" in g and "sidechaincompress" in g and "afade" in g
     assert "-crf 20" in g
+
+
+def test_nvenc_failure_is_remembered_for_the_process(monkeypatch):
+    monkeypatch.setattr(ve, "_NVENC_OK", None)
+    both = {"libx264", "h264_nvenc"}
+    assert ve.pick_encoder("auto", both) == "h264_nvenc"
+
+    def run(node):
+        if node == "h264_nvenc":
+            raise RuntimeError("no device")
+
+    ve.encode_with_fallback(lambda kw: kw["vcodec"], run, "auto", 20, encoders=both)
+    assert ve._NVENC_OK is False
+    assert ve.pick_encoder("auto", both) == "libx264"          # next clips skip NVENC
+    assert ve.pick_encoder("nvenc", both) == "libx264"
+
+
+def test_nvenc_probe_uses_synthetic_frame_and_is_cached(monkeypatch):
+    calls = []
+
+    class R:
+        returncode = 1
+
+    monkeypatch.setattr(ve, "_NVENC_OK", None)
+    monkeypatch.setattr(ve, "available_encoders", lambda refresh=False: {"h264_nvenc", "libx264"})
+    monkeypatch.setattr(ve.subprocess, "run", lambda a, **k: (calls.append(a), R())[1])
+    assert ve.pick_encoder("auto") == "libx264"                # probe failed (no GPU)
+    assert ve.pick_encoder("auto") == "libx264"
+    assert len(calls) == 1 and "color=s=256x256:d=0.1" in calls[0] and "h264_nvenc" in calls[0]
