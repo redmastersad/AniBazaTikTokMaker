@@ -83,6 +83,7 @@ async function logoUri(name) {
 const ratio = name => (S.fonts.find(f => f.name === name) || {}).em_ratio || 0.82;
 
 /* ------------------------------------------------------------------ preview */
+function isLight(c) { const h = (c || '#fff').replace('#', ''); const v = [0, 2, 4].map(i => parseInt(h.substr(i, 2), 16) || 0); return 0.299 * v[0] + 0.587 * v[1] + 0.114 * v[2] > 150; }
 function caseText(t, c) { return c === 'upper' ? t.toUpperCase() : c === 'lower' ? t.toLowerCase() : t; }
 function textCss(L, k) {
   const sw = 2 * (+L.outline || 0) * k;
@@ -130,7 +131,7 @@ function previewHTML(H, edit) {
       const t = esc(caseText(w, U.case));
       if (i !== active || U.anim === 'none') return t;
       const box = U.anim === 'box';
-      return `<span class="aw a-${esc(U.anim)}" style="color:${box ? '#000' : U.hl};${box ? `background:${U.hl};` : ''}">${t}</span>`;
+      return `<span class="aw a-${esc(U.anim)}" style="color:${box ? (isLight(U.hl) ? '#000' : '#fff') : U.hl};${box ? `background:${U.hl};` : ''}">${t}</span>`;
     });
     h += `<div class="el an-${esc(U.anim)} ${S.layer === 'subs' ? 'sel' : ''}" data-layer="subs" style="${textCss(U, k)}">${words.join(' ')}</div>`;
   }
