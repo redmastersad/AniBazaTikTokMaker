@@ -10,7 +10,7 @@ const S = {
 };
 const LAYERS = { subs: 'Субтитры', title: 'Заголовок', logo: 'Логотип' };
 const STEPS = ['Расшифровка', 'Поиск моментов', 'Монтаж и субтитры'];
-const MODELS = ['qwen-uncensored', 'llama3.1', 'qwen2.5:14b', 'gemma2:9b', 'mistral'];
+const MODELS = ['qwen-uncensored', 'qwen3.5:27b', 'qwen2.5:14b', 'llama3.1', 'gemma2:9b', 'mistral'];
 const SAMPLE = 'ты ещё не понял с кем связался?'.split(' ');
 const SAFE = {
   tiktok: [[84, 36, 16, 44], [0, 85, 100, 15], [0, 0, 100, 7]],
@@ -629,7 +629,7 @@ function renderSettings() {
       <div class="row"><span>Порог тишины</span><div style="display:flex;gap:10px;align-items:center;width:200px"><input type="range" min="0.8" max="5" step="0.1" value="${st.silence_gap}" data-num="silence_gap"><b id="vGap" class="small" style="width:46px">${st.silence_gap} с</b></div></div>
     </div>
   </div>
-  <div class="hint">Модель для ИИ выбирается в «Новой нарезке». По умолчанию это <code>qwen-uncensored</code> (Qwen 27B): она занимает видеокарту и оперативную память целиком и думает над серией несколько минут. Скачать другую: <code>ollama pull qwen2.5:14b</code> в командной строке.</div>`;
+  <div class="hint">Модель для ИИ выбирается в «Новой нарезке». По умолчанию это <code>qwen-uncensored</code> (Qwen 27B): она занимает видеокарту и оперативную память целиком и думает над серией несколько минут. Если выбранной модели нет в Ollama, берётся лучшая из установленных (в журнале будет написано, какая). Скачать такую же Qwen 27B из библиотеки Ollama: <code>ollama pull qwen3.5:27b</code> в командной строке; полегче: <code>ollama pull qwen2.5:14b</code>.</div>`;
 }
 
 /* ------------------------------------------------------------------ events */

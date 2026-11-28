@@ -17,6 +17,20 @@ import analyzer  # noqa: E402
 assert os.path.dirname(os.path.abspath(analyzer.__file__)) == ROOT, "tests must import analyzer.py of this checkout"
 
 
+class FakeClient:
+    """httpx.Client of analyzer._post: sends through analyzer.httpx.post, which is blocked or faked."""
+
+    def __init__(self, timeout=None, **kw):
+        self.timeout = timeout
+        self.closed = False
+
+    def post(self, url, json=None, **kw):
+        return analyzer.httpx.post(url, json=json, timeout=self.timeout)
+
+    def close(self):
+        self.closed = True
+
+
 @pytest.fixture(autouse=True)
 def no_real_calls(monkeypatch):
     def blocked(*a, **k):
@@ -24,6 +38,7 @@ def no_real_calls(monkeypatch):
 
     monkeypatch.setattr(analyzer.httpx, "post", blocked)
     monkeypatch.setattr(analyzer.httpx, "get", blocked)
+    monkeypatch.setattr(analyzer.httpx, "Client", FakeClient)
     monkeypatch.setattr(analyzer.subprocess, "run", blocked)
     monkeypatch.setattr(analyzer.time, "sleep", lambda s: None)
 

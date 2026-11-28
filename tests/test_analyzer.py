@@ -18,11 +18,16 @@ def span(blk):
 def test_blocks_grow_with_context(lines):
     plans = {ctx: analyzer.plan_blocks(lines, ctx) for ctx in analyzer.NUM_CTX_CHOICES}
     n8, n16, n32 = (len(plans[c]) for c in (8192, 16384, 32768))
-    assert n8 > n16 > n32 >= 2
+    # synthetic 24-minute episode:  8k -> ~8 min blocks,  16k -> ~18 min,  32k -> the whole episode at once
+    assert (n8, n16, n32) == (4, 2, 1)
     assert span(plans[8192][0]) < span(plans[16384][0]) < span(plans[32768][0])
-    # 32k: long blocks (the old code used 3 minutes), but never more than 10 minutes
-    assert 420 <= span(plans[32768][0]) <= analyzer.MAX_BLOCK_SEC + 1
-    assert n32 <= 4
+    assert 420 <= span(plans[8192][0]) <= 540 and 1000 <= span(plans[16384][0]) <= 1200
+    # a block fills about 60-70% of the context (estimated tokens of the whole request)
+    for ctx in (8192, 16384):
+        blk = plans[ctx][0]
+        quota = analyzer._block_quota(span(blk))
+        prompt = analyzer._block_prompt(blk, analyzer.DEFAULT_CATEGORIES, 25, 60, quota)
+        assert 0.58 <= (analyzer._est_tokens(prompt) + analyzer._block_predict(quota)) / ctx <= 0.70
 
 
 @pytest.mark.parametrize("ctx", analyzer.NUM_CTX_CHOICES)
@@ -83,9 +88,9 @@ def test_schema_is_short_and_never_asks_for_transcript_text():
 
 def test_num_predict_is_bounded_by_the_schema(fake, words):
     o = fake(moments=lambda ids, n: [moment(ids, 0.5)])
-    analyzer.find_highlights(words, num_ctx=32768)
+    analyzer.find_highlights(words, num_ctx=8192)
     for b in o.blocks:
-        assert 200 <= b["options"]["num_predict"] <= analyzer._block_predict(analyzer.MAX_MOMENTS_PER_BLOCK) <= 800
+        assert 200 <= b["options"]["num_predict"] <= analyzer._block_predict(analyzer.MAX_MOMENTS_PER_BLOCK) <= 1700
     rank = [b for b in o.generate if "ranking" in b["format"]["properties"]]
     assert rank and all(b["options"]["num_predict"] <= 200 for b in rank)
 
@@ -141,14 +146,35 @@ def test_ollama_not_running(monkeypatch, words):
     assert "Ollama не запущена" in str(e.value)
 
 
-def test_model_not_installed_is_named(fake, words):
-    o = fake(models=["llama3.1:latest", "mistral:latest"])
+def test_missing_model_falls_back_to_the_best_installed(fake, words, capsys):
+    o = fake(models=["mistral:latest", "llama3.1:latest", "qwen2.5:14b", "nomic-embed-text:latest"],
+             moments=lambda ids, n: [moment(ids, 0.5)])
+    assert analyzer.find_highlights(words, model_name="qwen-uncensored")
+    assert {b["model"] for b in o.posts} == {"qwen2.5:14b"}, "generate calls and the unload use the fallback"
+    assert "Модель qwen-uncensored не найдена в Ollama, использую qwen2.5:14b" in capsys.readouterr().out
+
+
+def test_model_preference_order():
+    pick = analyzer.best_installed_model
+    everything = ["mistral:latest", "llama3.1:latest", "qwen3:8b", "qwen2.5:14b", "qwen3.5:27b",
+                  "qwen-uncensored:latest"]
+    assert pick(everything) == "qwen-uncensored"
+    assert pick(everything[:-1]) == "qwen3.5:27b"
+    assert pick(everything[:-2]) == "qwen2.5:14b"
+    assert pick(everything[:-3]) == "qwen3:8b"
+    assert pick(["qwen3:8b", "qwen3.6:27b"]) == "qwen3.6:27b", "among other Qwens a 27B one first"
+    assert pick(everything[:-4]) == "llama3.1"
+    assert pick(["nomic-embed-text:latest", "mistral:latest"]) == "mistral"
+    assert pick(["nomic-embed-text:latest"]) is None and pick([]) is None
+
+
+def test_no_models_at_all_is_an_error_with_a_hint(fake, words):
+    o = fake(models=[])
     with pytest.raises(AnalysisError) as e:
         analyzer.find_highlights(words, model_name="qwen-uncensored")
     msg = str(e.value)
-    assert "qwen-uncensored" in msg and "не установлена" in msg and "ollama pull qwen-uncensored" in msg
-    assert "llama3.1" in msg, "the message lists what is installed"
-    assert not o.posts, "no generate call and no unload when the model is missing"
+    assert "нет ни одной" in msg and "ollama pull qwen3.5:27b" in msg and "qwen-uncensored" in msg
+    assert not o.posts, "no generate call and no unload when there is no model"
 
 
 def test_model_404_from_generate(fake):
@@ -186,14 +212,14 @@ def test_all_blocks_broken_is_a_failure_not_an_empty_list(fake, words):
 def test_ai_found_nothing_is_an_empty_list(fake, words):
     o = fake(moments=lambda ids, n: [])
     assert analyzer.find_highlights(words) == []
-    assert len(o.blocks) >= 2 and len(o.unloads) == 1
+    assert len(o.blocks) >= 1 and len(o.unloads) == 1
 
 
 def test_broken_block_and_nothing_found_is_a_failure(fake, words):
     o = fake(moments=lambda ids, n: [])
     o.queue += [answer("мусор"), answer("мусор")]  # the first block fails twice, the others find nothing
     with pytest.raises(AnalysisError) as e:
-        analyzer.find_highlights(words)
+        analyzer.find_highlights(words, num_ctx=8192)
     assert "1 из" in str(e.value) and "JSON" in str(e.value)
     assert len(o.unloads) == 1
 
@@ -201,7 +227,7 @@ def test_broken_block_and_nothing_found_is_a_failure(fake, words):
 def test_one_broken_block_does_not_kill_the_analysis(fake, words, capsys):
     o = fake(moments=lambda ids, n: [moment(ids, 0.5)])
     o.queue += [answer("мусор"), answer("мусор")]  # the first block fails twice
-    res = analyzer.find_highlights(words)
+    res = analyzer.find_highlights(words, num_ctx=8192)
     assert res
     assert "Ошибка ИИ в части 1" in capsys.readouterr().out
 
@@ -214,8 +240,9 @@ def test_resolve_and_migrate_model():
     assert analyzer.resolve_model("llama3.1", both) == "llama3.1", "an installed choice is respected"
     assert analyzer.resolve_model("llama3.1", ["qwen-uncensored:latest"]) == "qwen-uncensored"
     assert analyzer.resolve_model("qwen2.5:14b", ["qwen2.5:14b"]) == "qwen2.5:14b"
+    assert analyzer.resolve_model("llama3.1", ["mistral:latest"]) == "mistral"
     with pytest.raises(AnalysisError):
-        analyzer.resolve_model("llama3.1", ["mistral:latest"])
+        analyzer.resolve_model("llama3.1", [])
     # settings migration: only llama3.1 -> qwen, only when qwen is installed
     assert analyzer.migrate_default_model("llama3.1", both) == "qwen-uncensored"
     assert analyzer.migrate_default_model("llama3.1", ["llama3.1:latest"]) == "llama3.1"
@@ -293,7 +320,8 @@ def test_find_highlights_contract_progress_and_unload(fake, words, tmp_path, mon
     notes, prog = [], []
     report = tmp_path / "report.json"
     res = analyzer.find_highlights(words, categories=["hype", "funny"], max_clips=4, video_path="episode.mkv",
-                                   report_path=str(report), on_progress=prog.append, on_status=notes.append)
+                                   report_path=str(report), on_progress=prog.append, on_status=notes.append,
+                                   num_ctx=8192)
     assert 1 <= len(res) <= 4
     assert res == sorted(res, key=lambda h: h["start"])
     for h in res:
@@ -304,7 +332,7 @@ def test_find_highlights_contract_progress_and_unload(fake, words, tmp_path, mon
         assert a["end"] <= b["start"], "clips do not overlap"
     # progress: «часть N из M» before every model call, an ETA from the second call on
     total = len(o.blocks)
-    assert total == len(analyzer.plan_blocks(analyzer._split_lines(analyzer.clean_words(words)), 32768))
+    assert total == len(analyzer.plan_blocks(analyzer._split_lines(analyzer.clean_words(words)), 8192)) == 4
     assert notes[0].startswith(f"часть 1 из {total}")
     assert f"часть {total} из {total}" in notes[total - 1] and "остал" in notes[total - 1]
     assert "сравниваю" in notes[-1]
@@ -313,7 +341,7 @@ def test_find_highlights_contract_progress_and_unload(fake, words, tmp_path, mon
     assert len(o.generate) == total + 1
     assert o.posts[-1] == {**o.posts[-1], "model": "qwen-uncensored", "keep_alive": 0, "prompt": ""}
     assert len(o.unloads) == 1
-    assert all(b["keep_alive"] == "30m" and b["think"] is False and b["options"]["num_ctx"] == 32768
+    assert all(b["keep_alive"] == "30m" and b["think"] is False and b["options"]["num_ctx"] == 8192
                for b in o.generate)
     data = json.loads(report.read_text(encoding="utf-8"))
     assert data["model"] == "qwen-uncensored" and len(data["calls"]) == total + 1 and data["chosen"] == res
@@ -336,7 +364,7 @@ def test_short_transcript_makes_no_calls(fake):
 
 def test_moment_from_overlap_found_by_two_blocks_is_one_clip(fake, words):
     lines = analyzer._split_lines(analyzer.clean_words(words))
-    blocks = analyzer.plan_blocks(lines, 32768)
+    blocks = analyzer.plan_blocks(lines, 8192)
     shared = sorted({ln["i"] for ln in blocks[0]} & {ln["i"] for ln in blocks[1]})
     key = shared[len(shared) // 2]
 
@@ -347,7 +375,7 @@ def test_moment_from_overlap_found_by_two_blocks_is_one_clip(fake, words):
                  "why": "вызов", "score": 9 if n == 1 else 7, "title": f"Блок {n}"}]
 
     o = fake(moments=moments)
-    res = analyzer.find_highlights(words)
+    res = analyzer.find_highlights(words, num_ctx=8192)
     assert len(res) == 1 and res[0]["title"] == "Блок 1", "the higher-scored twin wins"
     assert not [b for b in o.generate if "ranking" in b["format"]["properties"]], "one candidate: nothing to rank"
 
@@ -371,7 +399,7 @@ def test_dense_text_does_not_explode_into_hundreds_of_blocks():
 
 def test_failed_ranking_keeps_the_block_results(fake, words, monkeypatch):
     o = fake(moments=lambda ids, n: [moment(ids, 0.5)])
-    blocks = len(analyzer.plan_blocks(analyzer._split_lines(analyzer.clean_words(words)), 32768))
+    blocks = len(analyzer.plan_blocks(analyzer._split_lines(analyzer.clean_words(words)), 8192))
     real_post = o.post
 
     def post(url, json=None, **kw):
@@ -382,7 +410,7 @@ def test_failed_ranking_keeps_the_block_results(fake, words, monkeypatch):
 
 
     monkeypatch.setattr(analyzer.httpx, "post", post)
-    res = analyzer.find_highlights(words)
+    res = analyzer.find_highlights(words, num_ctx=8192)
     assert len(res) >= 2 and len(o.blocks) == blocks and len(o.unloads) == 1
 
 
@@ -391,3 +419,59 @@ def test_garbage_numbers_from_the_model_are_ignored(fake, words):
             "title": "x"}, "строка вместо объекта", {"key_line": "abc"}]
     o = fake(moments=lambda ids, n: bad + [moment(ids, 0.5)], ranking=lambda n: [float("inf"), 99, -1, "x", 0])
     assert analyzer.find_highlights(words)
+
+
+# ------------------------------------------------------------------ cancel
+
+def test_whole_episode_in_one_call_at_32k(fake, words):
+    o = fake(moments=lambda ids, n: [moment(ids, 0.1), moment(ids, 0.5, score=9), moment(ids, 0.9, score=7)])
+    res = analyzer.find_highlights(words, num_ctx=32768, max_clips=6)
+    assert len(o.blocks) == 1 and len(res) == 3
+    assert "до 12 лучших" in o.blocks[0]["prompt"], "a long block may return more moments"
+
+
+def test_cancel_interrupts_a_running_request(fake, words, monkeypatch):
+    import threading
+    import time as real_time
+    o = fake()
+    cancel, started, release = threading.Event(), threading.Event(), threading.Event()
+    clients = []
+
+    class SlowClient:
+        def __init__(self, timeout=None, **kw):
+            self.closed = threading.Event()
+            clients.append(self)
+
+        def post(self, url, json=None, **kw):
+            o.posts.append(dict(json))
+            started.set()
+            release.wait(30)  # the model "thinks" until the test ends
+            raise httpx.ReadError("connection closed")
+
+        def close(self):
+            self.closed.set()
+
+    monkeypatch.setattr(analyzer.httpx, "Client", SlowClient)
+
+    def press_cancel():
+        started.wait(5)
+        cancel.set()
+
+    threading.Thread(target=press_cancel, daemon=True).start()
+    t0 = real_time.time()
+    try:
+        with pytest.raises(Exception) as e:
+            analyzer.find_highlights(words, cancel=cancel)
+        assert type(e.value).__name__ in ("Cancelled", "_Cancelled")
+        assert real_time.time() - t0 < 5, "cancel does not wait for the model"
+        assert clients[0].closed.wait(2), "the connection is closed, so Ollama stops generating"
+        assert len(o.generate) == 1 and len(o.unloads) == 1, "one interrupted call, then the unload"
+    finally:
+        release.set()
+
+
+def test_cancel_event_that_is_not_set_changes_nothing(fake, words):
+    import threading
+    o = fake(moments=lambda ids, n: [moment(ids, 0.5)])
+    assert analyzer.find_highlights(words, cancel=threading.Event())
+    assert len(o.unloads) == 1

@@ -8,8 +8,9 @@ How it works (each step fixes a reason the old version picked bad moments):
 2. The words are split into numbered LINES (sentence ends and pauses). The model never writes
    timestamps and never re-quotes the text: it answers with line numbers, so every clip starts and
    ends on a whole phrase and the (slow) answer stays short.
-3. The episode is read in overlapping blocks sized to the model's context (num_ctx): about 3 minutes
-   at 8k, up to 10 minutes at 32k. For every block the model returns a few best moments with a 1-10
+3. The episode is read in overlapping blocks sized to the model's context (num_ctx): a block fills
+   about 65% of the window, so 8k reads ~6 minutes at once and 32k usually the whole episode in one
+   call. For every block the model returns the best moments (about one per two minutes) with a 1-10
    score, the key line (the punchline), a short title and a very short reason. Loud lines, long
    pauses and songs are marked in the text the model reads.
 4. Every candidate is fitted to the wanted length around its key line (build-up before it, a
@@ -23,7 +24,8 @@ How it works (each step fixes a reason the old version picked bad moments):
 7. Final cut points snap to a pause, and to a scene cut right next to it when there is one,
    so a clip never starts or ends in the middle of a word or a shot.
 
-The model is a local Ollama one (default: Qwen 27B, `qwen-uncensored`). It stays loaded while one
+The model is a local Ollama one (default: Qwen 27B, `qwen-uncensored`; if the chosen model is not
+installed, the best installed one is used and the log says so). It stays loaded while one
 episode is analysed and is unloaded right after, so Whisper and FFmpeg get the video memory back.
 Failures (Ollama is off, no such model, out of memory, broken answers) raise AnalysisError with a
 Russian text for the user; an empty result means the AI honestly found nothing.
@@ -37,6 +39,7 @@ import json
 import os
 import re
 import subprocess
+import threading
 import time
 from typing import Callable, List, Optional
 
@@ -53,16 +56,20 @@ OLLAMA_TAGS_URL = OLLAMA_BASE + "/api/tags"
 
 DEFAULT_MODEL = "qwen-uncensored"   # the team's local Qwen 27B (Q4_K_M, 17 GB)
 LEGACY_MODEL = "llama3.1"           # the default of older versions, still in old settings.json files
+PUBLIC_MODEL = "qwen3.5:27b"        # the same size of Qwen from the Ollama library, for everyone else in the team
+# what to use when the chosen model is not installed: best first (then any other qwen, llama3.1, anything)
+MODEL_PREFERENCE = (DEFAULT_MODEL, PUBLIC_MODEL, "qwen2.5:14b")
 DEFAULT_NUM_CTX = 32768
 NUM_CTX_CHOICES = (8192, 16384, 32768)
 KEEP_ALIVE = "30m"                  # keep the model in memory between the calls of one analysis
 READ_TIMEOUT = 1800.0               # seconds for one answer: cold load (~1 min) + ~4 tokens/s on a half-CPU model
 
 CHARS_PER_TOKEN = 2.5               # conservative for Russian text
-TRANSCRIPT_SHARE = 0.25             # part of the free context one block of transcript may take
-MAX_BLOCK_SEC = 600.0               # and never more than 10 minutes per block
+TRANSCRIPT_SHARE = 0.65             # part of the context one request fills: instructions + a block of transcript +
+                                    # room for the answer (the rest is a safety margin: tokens are only estimated)
+MAX_BLOCK_SEC = 3600.0              # sanity limit only; the context decides the block size
 BLOCK_OVERLAP_MIN, BLOCK_OVERLAP_MAX = 60.0, 120.0
-MAX_MOMENTS_PER_BLOCK = 5
+MAX_MOMENTS_PER_BLOCK = 12
 TOKENS_PER_MOMENT = 130             # answer tokens one moment needs (numbers, category, reason, score, title)
 
 # What the AI director may look for (ids are stored in settings, labels are shown in the app)
@@ -275,19 +282,35 @@ def migrate_default_model(current: str, installed: List[str]) -> str:
     return current
 
 
+def best_installed_model(installed: List[str]) -> Optional[str]:
+    """The best model Ollama has for picking moments: qwen-uncensored, the public Qwen 27B, qwen2.5:14b,
+    any other Qwen, llama3.1, then whatever is there (None if there is nothing)."""
+    names = [m.removesuffix(":latest") for m in installed if m and "embed" not in m.lower()]
+    for want in MODEL_PREFERENCE:
+        if want in names:
+            return want
+    qwen = sorted(m for m in names if "qwen" in m.lower())
+    if qwen:
+        return next((m for m in qwen if "27b" in m.lower()), qwen[0])
+    if LEGACY_MODEL in names:
+        return LEGACY_MODEL
+    return names[0] if names else None
+
+
 def resolve_model(name: str, installed: List[str]) -> str:
-    """The model to really use: `name` if installed; the new default instead of a missing old default;
-    otherwise a clear error that names the model."""
+    """The model to really use: `name` if it is installed, otherwise the best installed one (the log says
+    which). An error only when Ollama has no model at all."""
     name = (name or DEFAULT_MODEL).strip()
     if _has_model(name, installed):
         return name
-    if name.removesuffix(":latest") == LEGACY_MODEL and _has_model(DEFAULT_MODEL, installed):
-        print(f"Модель {name} не установлена, беру {DEFAULT_MODEL}.")
-        return DEFAULT_MODEL
-    have = ", ".join(sorted(m.removesuffix(":latest") for m in installed)) or "ни одной"
-    raise AnalysisError(
-        f"Нейросеть «{name}» не установлена в Ollama. Установи её (команда в командной строке: "
-        f"ollama pull {name}) или выбери другую модель в «Новой нарезке». Сейчас установлены: {have}.")
+    best = best_installed_model(installed)
+    if best is None:
+        raise AnalysisError(
+            f"В Ollama нет ни одной нейросети (выбрана «{name}»). Скачай модель в командной строке: "
+            f"ollama pull {PUBLIC_MODEL} (17 ГБ, нужна видеокарта 12 ГБ и 32 ГБ памяти) "
+            f"или лёгкую: ollama pull {LEGACY_MODEL}. Потом запусти нарезку ещё раз.")
+    print(f"Модель {name} не найдена в Ollama, использую {best}.")
+    return best
 
 
 def _ollama_error(status: int, text: str, model: str, num_ctx: int) -> AnalysisError:
@@ -310,10 +333,53 @@ def _error_text(r: httpx.Response) -> str:
         return r.text.strip()
 
 
-def _post(body: dict) -> httpx.Response:
+class _Cancelled(Exception):
+    """Used only when video_editor (and its Cancelled) cannot be imported, e.g. in tests."""
+
+
+def _cancelled() -> Exception:
     try:
-        # connect fast (is Ollama there at all?), read slow: a cold load is ~1 min and the answer comes at ~4 tokens/s
-        return httpx.post(OLLAMA_URL, json=body, timeout=httpx.Timeout(READ_TIMEOUT, connect=5.0))
+        from video_editor import Cancelled
+        return Cancelled()
+    except ImportError:
+        return _Cancelled()
+
+
+def _post(body: dict, cancel=None) -> httpx.Response:
+    """One request to Ollama. With `cancel` (a threading.Event) the request runs in a helper thread, so the
+    «Отменить» button works at once: the connection is closed (Ollama stops generating when the client
+    goes away) and Cancelled is raised without waiting for the answer."""
+    # connect fast (is Ollama there at all?), read slow: a cold load is ~1 min and the answer comes at ~4 tokens/s
+    client = httpx.Client(timeout=httpx.Timeout(READ_TIMEOUT, connect=5.0))
+    box = {}
+
+    def work():
+        try:
+            box["r"] = client.post(OLLAMA_URL, json=body)
+        except BaseException as e:
+            box["e"] = e
+
+    def close():
+        try:
+            client.close()
+        except Exception:
+            pass
+
+    if cancel is None:
+        work()
+    else:
+        th = threading.Thread(target=work, daemon=True)
+        th.start()
+        while th.is_alive():
+            th.join(0.2)
+            if th.is_alive() and cancel.is_set():
+                threading.Thread(target=close, daemon=True).start()  # never wait for a stuck socket
+                raise _cancelled()
+    close()
+    if "r" in box:
+        return box["r"]
+    try:
+        raise box["e"]
     except (httpx.ConnectError, httpx.ConnectTimeout):
         raise AnalysisError(_MSG_NOT_RUNNING) from None
     except httpx.TimeoutException:
@@ -342,7 +408,7 @@ def _parse_json(text: str):
 
 
 def _ask(model: str, prompt: str, schema: dict, num_predict: int = 700, num_ctx: int = DEFAULT_NUM_CTX,
-         calls: list | None = None) -> dict:
+         calls: list | None = None, cancel=None) -> dict:
     """One Ollama call that returns parsed JSON. Raises AnalysisError (Russian text) when Ollama fails and
     BadAnswer when the answer is not JSON twice in a row."""
     body = {
@@ -356,7 +422,7 @@ def _ask(model: str, prompt: str, schema: dict, num_predict: int = 700, num_ctx:
     problem = ""
     for attempt in range(2):
         t0 = time.time()
-        r = _post(body)
+        r = _post(body, cancel)
         for _ in range(2):  # older Ollama / other models: no `think`, no JSON-schema `format`
             if r.status_code != 400:
                 break
@@ -367,7 +433,7 @@ def _ask(model: str, prompt: str, schema: dict, num_predict: int = 700, num_ctx:
                 body["format"] = "json"
             else:
                 break
-            r = _post(body)
+            r = _post(body, cancel)
         if r.status_code >= 400:
             raise _ollama_error(r.status_code, _error_text(r), model, int(num_ctx))
         try:
@@ -397,11 +463,11 @@ def _ask(model: str, prompt: str, schema: dict, num_predict: int = 700, num_ctx:
                     "Попробуй ещё раз или выбери другую модель.")
 
 
-def unload_model(model: str) -> bool:
+def unload_model(model: str, timeout: float = 60.0) -> bool:
     """Asks Ollama to free the model's memory now (Whisper and FFmpeg need the video card next)."""
     try:
         httpx.post(OLLAMA_URL, json={"model": model, "prompt": "", "keep_alive": 0, "stream": False},
-                   timeout=httpx.Timeout(60.0, connect=3.0))
+                   timeout=httpx.Timeout(timeout, connect=3.0))
         return True
     except Exception as e:
         print(f"Не получилось выгрузить нейросеть из памяти: {e}")
@@ -540,22 +606,24 @@ def plan_blocks(lines: List[dict], num_ctx: int, cats: List[str] | None = None,
                 min_len: float = 25, max_len: float = 60) -> List[List[dict]]:
     """Overlapping pieces of the episode, as long as the context allows.
 
-    Only a part of the window is filled with transcript (TRANSCRIPT_SHARE): the token count is an estimate,
-    and a model picks more carefully from ten minutes than from a whole episode. Bigger num_ctx -> longer
-    blocks -> fewer slow calls and more context per call. Neighbours overlap, so a moment on a border is
-    whole in one of them."""
+    One request (instructions + block + room for the answer) fills about TRANSCRIPT_SHARE (65%) of the
+    window; the rest is a safety margin, because the token count is only an estimate. Bigger num_ctx -> longer blocks -> fewer
+    slow calls and more of the episode seen at once (at 32k usually all of it). Neighbours overlap, so a
+    moment on a border is whole in one of them."""
     cats = cats or DEFAULT_CATEGORIES
     if not lines:
         return []
     overhead = _est_tokens(_block_prompt([], cats, min_len, max_len, MAX_MOMENTS_PER_BLOCK))
-    budget = max(600.0, (num_ctx - overhead - _block_predict(MAX_MOMENTS_PER_BLOCK)) * TRANSCRIPT_SHARE)
+    limit = num_ctx * TRANSCRIPT_SHARE  # the whole request: instructions + transcript + room for the answer
     blocks, i, n = [], 0, len(lines)
     while i < n:
         j, used = i, 0
         while j < n:
             ln = lines[j]
-            cost = 0 if ln["music"] else _est_tokens(f"[{ln['i']}] 00:00 {ln['text']} (громко)\n") + 4
-            if j > i and (used + cost > budget or ln["end"] - lines[i]["start"] > MAX_BLOCK_SEC):
+            cost = 0 if ln["music"] else _est_tokens(f"[{ln['i']}] {_fmt_t(ln['start'])} {ln['text']}\n")
+            seconds = ln["end"] - lines[i]["start"]
+            answer = _block_predict(_block_quota(seconds))
+            if j > i and j - i >= 8 and (overhead + used + cost + answer > limit or seconds > MAX_BLOCK_SEC):
                 break
             used += cost
             j += 1
@@ -818,15 +886,15 @@ def find_highlights(words_data: List[dict], model_name: str = DEFAULT_MODEL, cat
     finally:
         if state["asked"]:
             # give the video memory back to Whisper / FFmpeg (also after an error or a cancel)
-            unload_model(model_name)
+            # (after a cancel do not hang on Ollama for long: it may still be busy with the dropped request)
+            unload_model(model_name, 15.0 if cancel is not None and cancel.is_set() else 60.0)
 
 
 def _analyze(lines, blocks, model_name, cats, min_len, max_len, max_clips, num_ctx, curve, ref,
              video_path, report_path, cancel, progress, status, state) -> List[dict]:
     def check_cancel():
         if cancel is not None and cancel.is_set():
-            from video_editor import Cancelled
-            raise Cancelled()
+            raise _cancelled()
 
     total = len(blocks)
     print(f"ИИ ({model_name}, контекст {num_ctx}) читает серию: частей {total}, "
@@ -844,7 +912,7 @@ def _analyze(lines, blocks, model_name, cats, min_len, max_len, max_clips, num_c
         state["asked"] = True
         try:
             res = _ask(model_name, _block_prompt(blk, cats, min_len, max_len, quota), schema,
-                       num_predict=_block_predict(quota), num_ctx=num_ctx, calls=calls)
+                       num_predict=_block_predict(quota), num_ctx=num_ctx, calls=calls, cancel=cancel)
         except BadAnswer as e:
             failed += 1
             last_error = e
@@ -874,7 +942,7 @@ def _analyze(lines, blocks, model_name, cats, min_len, max_len, max_clips, num_c
         print(f"ИИ сравнивает между собой {len(pool)} лучших моментов...")
         try:
             res = _ask(model_name, _rank_prompt(pool, lines, num_ctx), _RANK_SCHEMA,
-                       num_predict=_rank_predict(len(pool)), num_ctx=num_ctx, calls=calls)
+                       num_predict=_rank_predict(len(pool)), num_ctx=num_ctx, calls=calls, cancel=cancel)
         except AnalysisError as e:  # ranking is optional: the block results are not thrown away
             res = {}
             print(f"Ошибка ИИ при сравнении моментов: {e} Беру оценки по частям.")
