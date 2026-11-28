@@ -37,7 +37,7 @@ class MediaServer:
     def resolve(self, url_path: str):
         """/<token>/<file>.mp4 -> absolute path inside the clips folder, or None."""
         parts = unquote(urlsplit(url_path).path).split("/")
-        if len(parts) != 3 or parts[0] != "" or not secrets.compare_digest(parts[1], self.token):
+        if len(parts) != 3 or parts[0] != "" or not secrets.compare_digest(parts[1].encode("utf-8"), self.token.encode("utf-8")):
             return None
         fn = parts[2]
         if fn != os.path.basename(fn) or not fn.lower().endswith(".mp4") or fn.startswith("."):

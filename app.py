@@ -247,7 +247,7 @@ class Jobs:
                     "show": show, "episode": ep, "size": os.path.getsize(p), "duration": 0,
                     "thumb": None, "status": "queued", "step": -1, "step_progress": 0.0,
                     "percent": 0.0, "moments": [], "clip_index": -1, "words": 0, "error": "",
-                    "started": None, "finished": None, "clips": 0,
+                    "started": None, "finished": None, "clips": 0, "review": None, "skipped": False,
                     # hand-made input: ready subtitles instead of Whisper, typed timecodes instead of the AI
                     "subs_file": find_subtitles_for(p), "timecodes": "", "manual": [], "manual_plus_ai": True,
                 }

@@ -975,6 +975,7 @@ async function rvGo() {
 }
 async function rvSkip() {
   if (!S.rv || !(await confirmBox('Пропустить серию?', 'Ничего не будет смонтировано. Анализ сохранится: при повторном добавлении серии расшифровка и моменты не пересчитаются.', 'Пропустить'))) return;
+  if (!S.rv) return;
   S.rvDone = S.rv.job; await api().review_skip(S.rv.job); S.rv = null; await poll(); if (S.screen === 'run') renderRun();
 }
 document.addEventListener('click', e => {

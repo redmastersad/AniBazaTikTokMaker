@@ -190,8 +190,12 @@ def rerender_clip(entry: dict, output_dir: str, start: float, end: float, title:
     if end - start < review.MIN_CLIP:
         raise ValueError("Конец должен быть позже начала")
     cached = review.load_job_cache(video_path)
-    words_data = (cached or {}).get("words_data") or review.load_transcript(video_path)
+    words_data = (cached or {}).get("words_data")  # already cleaned by process_video (or built from subtitles)
     if not words_data:
+        words_data = review.load_transcript(video_path)
+        if words_data:
+            words_data = clean_words(words_data)
+    if not words_data and not (cached and cached.get("words_data") == []):  # [] = a manual-timecodes run without subtitles
         if opts.get("subs_file"):
             words_data = subtitles_to_words(opts["subs_file"])
         else:
@@ -302,7 +306,6 @@ def process_video(video_path: str, output_dir: str, logo_path: str = None, music
         chosen = on_review(highlights, words_data)
         if chosen is None:
             print("Серия пропущена пользователем")
-            review.mark_job_cache(video_path, "skipped")
             return []
         highlights = chosen
         review.save_job_cache(video_path, words_data, highlights, sig, "review")  # keep the edits if the app closes now

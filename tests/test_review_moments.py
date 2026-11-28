@@ -165,7 +165,7 @@ def test_invalid_edit_keeps_waiting_then_skip_renders_nothing(env):
     t.join(5)
     assert box["result"] == [] and job.get("skipped") is True and job["status"] == "running"
     assert env.format.call_count == 0
-    assert review.load_job_cache(env.video)["status"] == "skipped"
+    assert review.load_job_cache(env.video)["status"] == "review"   # a skipped episode keeps its analysis
 
 
 def test_no_review_when_setting_is_off(env):
