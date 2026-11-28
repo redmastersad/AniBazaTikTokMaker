@@ -468,18 +468,68 @@ function renderStyleSide() {
 }
 
 /* ------------------------------------------------------------------ RUN */
+/* Экран обработки собирается один раз; дальше обновляются только изменившиеся куски,
+   поэтому не сбрасываются прокрутка и выделение текста, а журнал дописывается, а не перерисовывается. */
+const setHTML = (el, html) => { if (el && el._h !== html) { el._h = html; el.innerHTML = html; } };
+function overallProgress(jobs) {
+  const act = jobs.filter(j => j.status !== 'cancelled');
+  const known = act.filter(j => j.duration).map(j => j.duration), avg = known.length ? known.reduce((a, b) => a + b, 0) / known.length : 1;
+  let sum = 0, w = 0, done = 0;
+  for (const j of act) {
+    const wt = j.duration || avg, fin = ['done', 'empty', 'error'].includes(j.status);
+    w += wt; sum += wt * (fin ? 1 : j.status === 'running' ? (j.percent || 0) : 0); if (fin) done++;
+  }
+  return { total: act.length, done, pct: w ? Math.round(sum / w * 100) : 0 };
+}
 function renderRun() {
   const box = $('#s-run'); if (S.screen !== 'run') return;
+  if (!box._built) {
+    box._built = true;
+    box.innerHTML = `<div class="head" id="rHead"></div>
+      <div class="card total" id="rTotal" hidden><div class="t" id="rTotalT"></div><div class="bar"><i id="rTotalBar" style="width:0"></i></div></div>
+      <div class="card job" id="rJob" hidden>
+        <div style="display:flex;gap:14px;align-items:center"><div id="rJobHead" style="display:contents"></div><div id="rPct" style="font:800 28px 'Unbounded UI';color:var(--pink)"></div></div>
+        <div class="bar" style="height:8px;margin:14px 0 0"><i id="rBar" style="width:0"></i></div>
+        <div class="steps" id="rSteps"></div>
+      </div>
+      <div class="rgrid" id="rGrid">
+        <div class="card scroll" id="rMomCard" style="padding:16px 18px"><div class="sec">ИИ нашёл моменты</div><div id="rMoms"></div></div>
+        <div class="rcol">
+          <div class="card scroll" id="rQueue" style="padding:16px 18px;max-height:45%" hidden></div>
+          <div class="card empty" id="rEmpty" hidden></div>
+          ${logHTML()}
+        </div>
+      </div>`;
+  }
   const jobs = S.prog.jobs, cur = jobs.find(j => j.status === 'running') || [...jobs].reverse().find(j => j.started);
   const waiting = jobs.filter(j => j.status === 'queued');
-  const total = jobs.filter(j => j.status !== 'cancelled').length, idx = cur ? jobs.filter(j => j.status !== 'cancelled').indexOf(cur) + 1 : 0;
+  const live = jobs.filter(j => j.status !== 'cancelled'), total = live.length, idx = cur ? live.indexOf(cur) + 1 : 0;
   let sub = 'Пока ничего не обрабатывается';
   if (S.prog.running && cur) sub = `Серия ${idx} из ${total}` + (cur.eta ? ` · осталось около ${Math.max(1, Math.round((cur.eta + waiting.reduce((a, j) => a + (j.duration || 1400) * 0.35, 0)) / 60))} мин` : '');
   else if (cur) sub = { done: 'Готово', empty: 'ИИ не нашёл моментов', error: 'Ошибка', cancelled: 'Отменено' }[cur.status] || '';
-  const head = `<div class="head"><div><h1>Обработка</h1><div class="sub">${sub}${S.prog.paused ? ' · <span style="color:var(--amber)">пауза после текущего шага</span>' : ''}</div></div>
-    <div style="display:flex;gap:10px">${S.prog.running ? `${S.prog.paused ? '<button class="btn" data-act="resume">▶ Продолжить</button>' : '<button class="btn" data-act="pause">❚❚ Пауза</button>'}<button class="btn danger" data-act="cancel">✕ Отменить</button>` : `<button class="btn" data-act="clearjobs">Очистить список</button><button class="btn p" data-act="go-new">＋ Новая нарезка</button>`}</div></div>`;
-  if (!cur) { box.innerHTML = head + `<div class="card empty"><b>Очередь пуста</b><div>Добавь серии в «Новой нарезке» и нажми «Нарезать».</div></div>` + logHTML(); scrollLog(); return; }
+  setHTML($('#rHead'), `<div><h1>Обработка</h1><div class="sub">${sub}${S.prog.paused ? ' · <span style="color:var(--amber)">пауза после текущего шага</span>' : ''}</div></div>
+    <div style="display:flex;gap:10px;flex-wrap:wrap">${S.prog.running ? `${S.prog.paused ? `<button class="btn" data-act="resume">${ico('play')}Продолжить</button>` : `<button class="btn" data-act="pause">${ico('pause')}Пауза</button>`}<button class="btn danger" data-act="cancel">${ico('x')}Отменить</button>` : `<button class="btn" data-act="clearjobs">Очистить список</button><button class="btn p" data-act="go-new">${ico('plus')}Новая нарезка</button>`}</div>`);
+
+  // общий прогресс по всей очереди (для одной серии он совпал бы с прогрессом серии, поэтому от двух и больше)
+  const ov = overallProgress(jobs), showTotal = !!cur && ov.total > 1;
+  $('#rTotal').hidden = !showTotal;
+  if (showTotal) {
+    setHTML($('#rTotalT'), `<span>Вся очередь · готово <b>${ov.done} из ${ov.total}</b> ${plural(ov.total, 'серии', 'серий', 'серий')}</span><b>${ov.pct}%</b>`);
+    $('#rTotalBar').style.width = ov.pct + '%';
+  }
+
+  $('#rJob').hidden = !cur;
+  $('#rMomCard').hidden = !cur;
+  $('#rGrid').classList.toggle('solo', !cur);
+  $('#rEmpty').hidden = !!cur;
+  if (!cur) {
+    const e = $('#rEmpty'); setHTML(e, `<div class="ei"><svg viewBox="0 0 24 24" aria-hidden="true">${IC.inbox}</svg></div><b>Очередь пуста</b><div>Добавь серии в «Новой нарезке» и нажми «Нарезать».</div>`);
+    $('#rQueue').hidden = true; syncLog(); return;
+  }
   const pct = Math.round((cur.percent || 0) * 100);
+  setHTML($('#rJobHead'), `<div class="th" style="width:96px;${cur.thumb ? `background-image:url(${cur.thumb})` : ''}"><b>${cur.duration ? fmtT(cur.duration) : ''}</b></div>
+      <div style="flex:1;min-width:0"><b style="font-size:var(--fs-lg)">${esc(epName(cur))}</b><div class="mute small">${cur.status === 'error' ? `<span style="color:var(--red)">${esc(cur.error)}</span>` : esc(cur.file)}</div></div>`);
+  $('#rPct').textContent = pct + '%'; $('#rBar').style.width = pct + '%';
   const steps = STEPS.map((n, i) => {
     const state = cur.status === 'done' || i < cur.step ? 'done' : i === cur.step && cur.status === 'running' ? 'run' : '';
     let b = '', d = '';
@@ -488,32 +538,34 @@ function renderRun() {
     if (i === 2) { b = cur.moments.length ? `Клип ${Math.max(1, Math.min(cur.clip_index + 1, cur.moments.length))} из ${cur.moments.length}` : 'Ждёт'; d = `${cur.clips} готово`; }
     return `<div class="st ${state}"><div class="n">${state === 'done' ? '✓' : state === 'run' ? '●' : '○'} ${n}</div><b>${b}</b><div class="mute small">${d}</div>${state === 'run' ? `<div class="bar" style="margin:6px 0 0"><i style="width:${Math.round(cur.step_progress * 100)}%"></i></div>` : ''}</div>`;
   }).join('');
+  setHTML($('#rSteps'), steps);
   const moments = cur.moments.length ? cur.moments.map(m => `<div class="moment ${m.status === 'run' ? 'run' : ''}"><span class="time">${fmtT(m.start)}–${fmtT(m.end)}</span>
       <div style="min-width:0"><b>${esc(m.title)}</b><div class="mute small">${esc(catLabel(m.category))}${m.why ? ' · ' + esc(m.why) : ''}</div></div>
       ${m.status === 'done' ? '<span class="pill g">готов</span>' : m.status === 'run' ? `<span class="pill p">монтаж ${Math.round((m.progress || 0) * 100)}%</span>` : '<span class="pill m">в очереди</span>'}</div>`).join('')
     : `<div class="mute small">${cur.status === 'empty' ? 'ИИ не нашёл подходящих моментов. Попробуй другую модель или больше категорий.' : 'Моменты появятся после расшифровки.'}</div>`;
-  box.innerHTML = head + `
-  <div class="card job">
-    <div style="display:flex;gap:14px;align-items:center"><div class="th" style="width:96px;${cur.thumb ? `background-image:url(${cur.thumb})` : ''}"><b>${cur.duration ? fmtT(cur.duration) : ''}</b></div>
-      <div style="flex:1;min-width:0"><b style="font-size:16px">${esc(epName(cur))}</b><div class="mute small">${cur.status === 'error' ? `<span style="color:var(--red)">${esc(cur.error)}</span>` : esc(cur.file)}</div></div>
-      <div style="font:800 28px 'Unbounded UI';color:var(--pink)">${pct}%</div></div>
-    <div class="bar" style="height:8px;margin:14px 0 0"><i style="width:${pct}%"></i></div>
-    <div class="steps">${steps}</div>
-  </div>
-  <div style="display:grid;grid-template-columns:1fr 1fr;gap:18px;flex:1;min-height:0">
-    <div class="card scroll" style="padding:16px 18px"><div class="sec">ИИ нашёл моменты</div>${moments}</div>
-    <div style="display:flex;flex-direction:column;gap:12px;min-height:0">
-      ${waiting.length ? `<div class="card scroll" style="padding:16px 18px;max-height:45%"><div class="sec">Дальше в очереди</div>${waiting.map(j => `<div class="ep" style="margin-bottom:8px"><div class="th" style="${j.thumb ? `background-image:url(${j.thumb})` : ''}"><b>${j.duration ? fmtT(j.duration) : ''}</b></div><div><b>${esc(epName(j))}</b><div class="mute small">ждёт</div></div><span></span><span class="x" data-rm="${j.id}">×</span></div>`).join('')}</div>` : ''}
-      ${logHTML()}
-    </div>
-  </div>`;
-  scrollLog();
+  setHTML($('#rMoms'), moments);
+  const q = $('#rQueue'); q.hidden = !waiting.length;
+  if (waiting.length) setHTML(q, `<div class="sec">Дальше в очереди</div>${waiting.map(j => `<div class="ep" style="margin-bottom:8px"><div class="th" style="${j.thumb ? `background-image:url(${j.thumb})` : ''}"><b>${j.duration ? fmtT(j.duration) : ''}</b></div><div><b>${esc(epName(j))}</b><div class="mute small">ждёт</div></div><span></span><span class="x" data-rm="${j.id}" title="Убрать">×</span></div>`).join('')}`);
+  syncLog();
 }
 function logHTML() {
-  return `<div class="log" id="log" style="flex:1"><div class="sec" style="margin-bottom:6px">Журнал</div>${S.log.slice(-200).map(l => {
-    const c = /error|ошибк|failed|traceback/i.test(l.text) ? 'err' : /found highlight|найден/i.test(l.text) ? 'ai' : /saved|complete|done|готов/i.test(l.text) ? 'ok' : '';
-    return `<div class="${c}"><span class="t">${l.t}</span>${esc(l.text)}</div>`;
-  }).join('')}</div>`;
+  return `<div class="log" id="log" style="flex:1"><div class="sec" style="margin-bottom:6px">Журнал</div><div id="logBody"></div></div>`;
+}
+/* дописывает только новые строки; прокручивает вниз, только если пользователь и так был внизу */
+function syncLog() {
+  const l = $('#log'), body = $('#logBody'); if (!l || !body) return;
+  const last = syncLog._seq || 0, fresh = S.log.filter(x => x.seq > last);
+  if (!fresh.length) return;
+  const atBottom = !syncLog._init || l.scrollHeight - l.scrollTop - l.clientHeight < 28;
+  const frag = document.createDocumentFragment();
+  for (const x of fresh) {
+    const c = /error|ошибк|failed|traceback/i.test(x.text) ? 'err' : /found highlight|найден/i.test(x.text) ? 'ai' : /saved|complete|done|готов/i.test(x.text) ? 'ok' : '';
+    const d = document.createElement('div'); d.className = c; d.innerHTML = `<span class="t">${esc(x.t)}</span>${esc(x.text)}`; frag.appendChild(d);
+  }
+  body.appendChild(frag);
+  while (body.childElementCount > 200) body.firstElementChild.remove();
+  syncLog._seq = fresh[fresh.length - 1].seq; syncLog._init = true;
+  if (atBottom) l.scrollTop = l.scrollHeight;
 }
 function scrollLog() { const l = $('#log'); if (l) l.scrollTop = l.scrollHeight; }
 
