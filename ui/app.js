@@ -8,7 +8,7 @@ const S = {
   log: [], logSeq: 0, clips: [], clipsDir: '', clipSel: new Set(), clipFilter: 'all', clipsDone: -1,
   layer: 'subs', safe: 'tiktok', loadedFonts: new Set(), logoUri: {}, upFocus: false,
 };
-const LAYERS = { subs: 'Субтитры', title: 'Заголовок', logo: 'Логотип' };
+const LAYERS = { subs: 'Субтитры', title: 'Заголовок', hook: 'Хук', logo: 'Логотип' };
 const STEPS = ['Расшифровка', 'Поиск моментов', 'Монтаж и субтитры'];
 const MODELS = ['llama3.1', 'qwen2.5:14b', 'gemma2:9b', 'mistral'];
 const SAMPLE = 'ты ещё не понял с кем связался?'.split(' ');
@@ -117,15 +117,22 @@ function previewHTML(H, edit) {
     ensureFont(T.font);
     h += `<div class="el ${S.layer === 'title' ? 'sel' : ''}" data-layer="title" style="${textCss(T, k)}">${esc(caseText(sampleTitle(), T.case))}</div>`;
   }
+  const HK = st.hook;
+  if (HK && HK.visible) {
+    ensureFont(HK.font);
+    h += `<div class="el hk ${S.layer === 'hook' ? 'sel' : ''}" data-layer="hook" style="${textCss(HK, k)}">${esc(caseText(sampleTitle(), HK.case))}</div>`;
+  }
   const U = st.subs;
   if (U.visible) {
     ensureFont(U.font);
     const n = clamp(+U.words || 3, 1, SAMPLE.length), active = n > 1 ? 1 : 0;
     const words = SAMPLE.slice(0, n).map((w, i) => {
       const t = esc(caseText(w, U.case));
-      return i === active && U.anim !== 'none' ? `<span style="color:${U.hl}">${t}</span>` : t;
+      if (i !== active || U.anim === 'none') return t;
+      const box = U.anim === 'box';
+      return `<span class="aw a-${esc(U.anim)}" style="color:${box ? '#000' : U.hl};${box ? `background:${U.hl};` : ''}">${t}</span>`;
     });
-    h += `<div class="el ${S.layer === 'subs' ? 'sel' : ''}" data-layer="subs" style="${textCss(U, k)}">${words.join(' ')}</div>`;
+    h += `<div class="el an-${esc(U.anim)} ${S.layer === 'subs' ? 'sel' : ''}" data-layer="subs" style="${textCss(U, k)}">${words.join(' ')}</div>`;
   }
   if (edit) {
     const sel = st[S.layer];
@@ -255,6 +262,8 @@ function renderNew() {
       <div class="row"><span>Вырезать тишину <span class="mute small">&gt; ${st.silence_gap} сек</span></span><div class="tg ${st.remove_silence ? 'on' : ''}" data-tg="remove_silence"></div></div>
       <div class="row"><span>Зеркалить кадр <span class="mute small">против копирайта</span></span><div class="tg ${st.mirror ? 'on' : ''}" data-tg="mirror"></div></div>
       <div class="row"><span>Срезать вшитые сабы <span class="mute small">низ кадра ${st.hardsub_band}%</span></span><div class="tg ${st.cut_hardsubs ? 'on' : ''}" data-tg="cut_hardsubs"></div></div>
+      <div class="row"><span>Умный кадр <span class="mute small">следить за лицами</span></span><div class="tg ${st.smart_crop ? 'on' : ''}" data-tg="smart_crop"></div></div>
+      <div class="row"><span>Приглушать музыку под речь</span><div class="tg ${st.duck_music ? 'on' : ''}" data-tg="duck_music"></div></div>
       <div class="row"><span>Цвет, зерно, виньетка</span><div class="tg ${st.filters ? 'on' : ''}" data-tg="filters"></div></div>
       <div class="row"><span>Нейросеть</span><select data-set="ollama_model" style="min-width:0;max-width:190px">${models.map(m => `<option value="${esc(m)}" ${m === st.ollama_model ? 'selected' : ''}>${esc(m)}${installed.length && !installed.includes(m) ? ' (не скачана)' : ''}</option>`).join('')}</select></div>
       <div class="row"><span>Папка для клипов</span><span class="btn sm" data-act="outdir" title="${esc(st.out_dir)}" style="max-width:190px;overflow:hidden;text-overflow:ellipsis">📁 ${esc(st.out_dir.split(/[\\/]/).pop() || st.out_dir)}</span></div>
@@ -340,8 +349,8 @@ function renderPresets() {
 }
 function renderLayers() {
   const box = $('#layers'); if (!box) return;
-  const st = S.settings.style, icons = { subs: 'Аа', title: 'T', logo: '◆' };
-  box.innerHTML = Object.entries(LAYERS).map(([id, label]) => `<div class="lay ${S.layer === id ? 'on' : ''}" data-layer-pick="${id}"><i>${icons[id]}</i>${label}${id === 'title' ? ' <span class="mute small">от ИИ</span>' : ''}<span class="e ${st[id].visible ? '' : 'off'}" data-vis="${id}" title="Показать/скрыть">${st[id].visible ? '👁' : '⊘'}</span></div>`).join('');
+  const st = S.settings.style, icons = { subs: 'Аа', title: 'T', hook: '!', logo: '◆' };
+  box.innerHTML = Object.entries(LAYERS).map(([id, label]) => `<div class="lay ${S.layer === id ? 'on' : ''}" data-layer-pick="${id}"><i>${icons[id]}</i>${label}${id === 'title' ? ' <span class="mute small">от ИИ</span>' : id === 'hook' ? ' <span class="mute small">первые 2.5 с</span>' : ''}<span class="e ${st[id].visible ? '' : 'off'}" data-vis="${id}" title="Показать/скрыть">${st[id].visible ? '👁' : '⊘'}</span></div>`).join('');
 }
 function renderFontList() {
   const box = $('#fontList'); if (!box) return;
@@ -379,8 +388,10 @@ function renderStyleSide() {
       <div class="row" style="padding:4px 0;gap:12px"><span>Обводка</span><input type="range" min="0" max="12" step="0.5" value="${L.outline}" data-sty="outline" data-unit=" px" style="max-width:110px"><b class="small" data-out="outline" style="width:38px;text-align:right">${L.outline} px</b><input type="color" value="${L.outline_color}" data-stycolor="outline_color"></div>
       <div class="row" style="padding:4px 0"><span>Тень</span><div class="tg ${L.shadow ? 'on' : ''}" data-stytg="shadow"></div></div>`;
     if (S.layer === 'subs') {
-      h += `<div class="row" style="padding:4px 0"><span>Анимация</span><div class="seg">${[['pop', 'Поп'], ['karaoke', 'Караоке'], ['none', 'Нет']].map(([v, l]) => `<span class="${L.anim === v ? 'on' : ''}" data-styseg="anim" data-v="${v}">${l}</span>`).join('')}</div></div>
+      h += `<div class="row" style="padding:4px 0"><span>Анимация</span><div class="seg">${[['pop', 'Поп'], ['bounce', 'Прыжок'], ['slide', 'Подъезд'], ['box', 'Плашка'], ['karaoke', 'Караоке'], ['none', 'Нет']].map(([v, l]) => `<span class="${L.anim === v ? 'on' : ''}" data-styseg="anim" data-v="${v}">${l}</span>`).join('')}</div></div>
         <div class="row" style="padding:4px 0"><span>Слов на экране</span><div class="seg">${[1, 2, 3, 4, 5].map(v => `<span class="${+L.words === v ? 'on' : ''}" data-styseg="words" data-v="${v}">${v}</span>`).join('')}</div></div>`;
+    } else if (S.layer === 'hook') {
+      h += `<div class="hint">Крупный текст в первые секунды клипа (выезжает с «хлопком»). Берётся из названия клипа от ИИ, не мешает заголовку.</div>`;
     } else {
       h += `<div class="hint">Заголовок пишет ИИ для каждого клипа и висит весь ролик.</div>`;
     }
@@ -625,6 +636,8 @@ function renderSettings() {
       <div class="row"><span>Распознавание речи</span><select data-set="whisper_model">${[['large-v3', 'large-v3 · точнее (6+ ГБ)'], ['medium', 'medium · быстрее'], ['small', 'small · для слабых ПК']].map(([v, l]) => `<option value="${v}" ${v === st.whisper_model ? 'selected' : ''}>${l}</option>`).join('')}</select></div>
       <div class="row"><span>Ollama</span><span>${o.ok ? `<span class="dot"></span>работает · ${(o.models || []).length} моделей` : '<span class="dot off"></span>не запущена — открой Ollama'}</span></div>
       <div class="row"><span>Срез вшитых сабов <span class="mute small">сколько отрезать снизу</span></span><div style="display:flex;gap:10px;align-items:center;width:200px"><input type="range" min="8" max="35" step="1" value="${st.hardsub_band}" data-num="hardsub_band"><b id="vBand" class="small" style="width:46px">${st.hardsub_band}%</b></div></div>
+      <div class="row"><span>Кодек <span class="mute small">NVENC быстрее, нужна видеокарта NVIDIA</span></span><select data-set="codec">${[['auto', 'Авто'], ['nvenc', 'NVENC (видеокарта)'], ['x264', 'x264 (процессор)']].map(([v, l]) => `<option value="${v}" ${v === st.codec ? 'selected' : ''}>${l}</option>`).join('')}</select></div>
+      <div class="row"><span>Качество <span class="mute small">CRF/CQ: меньше — лучше и тяжелее</span></span><div style="display:flex;gap:10px;align-items:center;width:200px"><input type="range" min="16" max="28" step="1" value="${st.quality}" data-num="quality"><b id="vQ" class="small" style="width:46px">${st.quality}</b></div></div>
       <div class="row"><span>Порог тишины</span><div style="display:flex;gap:10px;align-items:center;width:200px"><input type="range" min="0.8" max="5" step="0.1" value="${st.silence_gap}" data-num="silence_gap"><b id="vGap" class="small" style="width:46px">${st.silence_gap} с</b></div></div>
     </div>
   </div>
@@ -780,6 +793,7 @@ document.addEventListener('input', e => {
     if (k === 'max_clips') { $('#vCnt').textContent = 'до ' + v; $$('.ep > .chip').forEach(c => { if (/^до /.test(c.textContent)) c.textContent = `до ${v} клипов`; }); }
     if (k === 'music_volume') $(out[k]).textContent = v + ' дБ';
     if (k === 'silence_gap') $(out[k]).textContent = v + ' с';
+    if (k === 'quality' && $('#vQ')) $('#vQ').textContent = v;
     if (k === 'hardsub_band' && $('#vBand')) $('#vBand').textContent = v + '%';
     return save();
   }
