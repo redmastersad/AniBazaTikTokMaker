@@ -8,7 +8,7 @@ import time
 
 from dotenv import load_dotenv
 
-from analyzer import clean_words, find_highlights
+from analyzer import DEFAULT_MODEL, DEFAULT_NUM_CTX, AnalysisError, clean_words, find_highlights
 from manual import subtitles_to_words
 from style import APP_DIR, normalize_style, resolve_logo
 from subtitles import generate_ass_subtitles
@@ -32,6 +32,7 @@ DEFAULT_OPTIONS = {
     "subs_file": None,        # ready .ass/.srt: used instead of Whisper
     "moments": None,          # typed timecodes [{start, end, title}]
     "moments_plus_ai": True,  # True: the AI still picks its moments too; False: only the typed ones
+    "num_ctx": DEFAULT_NUM_CTX,  # context window of the Ollama model (8192 / 16384 / 32768)
 }
 
 
@@ -92,11 +93,13 @@ def _wait_if_paused(pause, cancel):
 
 
 def process_video(video_path: str, output_dir: str, logo_path: str = None, music_path: str = None,
-                  remove_silence: bool = True, ai_model: str = "llama3.1", style: dict | None = None,
+                  remove_silence: bool = True, ai_model: str = DEFAULT_MODEL, style: dict | None = None,
                   options: dict | None = None, on_event=None, cancel=None, pause=None):
     """
     Full pipeline for one episode. Returns the list of generated clip paths.
     on_event(kind, data) reports progress to the app: step / moments / clip_start / clip_progress / clip_done.
+    A "step" event of the AI step may carry "note": a short Russian status («часть 2 из 3 · осталось около 4 мин»).
+    Raises analyzer.AnalysisError (Russian text) when the AI could not work; an empty list means it found nothing.
     """
     opts = dict(DEFAULT_OPTIONS)
     opts.update(options or {})
@@ -145,19 +148,37 @@ def process_video(video_path: str, output_dir: str, logo_path: str = None, music
             "explanation": "Таймкоды вручную", "category": "manual", "score": 5,
         } for n, m in enumerate(manual_moments, 1)]
     if not only_manual:
-        ai = find_highlights(words_data, model_name=ai_model, categories=opts["categories"],
-                             min_len=opts["clip_min"], max_len=opts["clip_max"], max_clips=opts["max_clips"],
-                             video_path=video_path, report_path=report, cancel=cancel,
-                             on_progress=lambda p: emit("step", {"step": 1, "progress": p}))
+        ai_state = {"progress": 0.0, "note": ""}
+
+        def _ai_progress(p):
+            ai_state["progress"] = p
+            emit("step", {"step": 1, "progress": p, "note": ai_state["note"]})
+
+        def _ai_status(text):
+            ai_state["note"] = text
+            emit("step", {"step": 1, "progress": ai_state["progress"], "note": text})
+
+        try:
+            ai = find_highlights(words_data, model_name=ai_model, categories=opts["categories"],
+                                 min_len=opts["clip_min"], max_len=opts["clip_max"], max_clips=opts["max_clips"],
+                                 video_path=video_path, report_path=report, cancel=cancel,
+                                 num_ctx=opts.get("num_ctx") or DEFAULT_NUM_CTX,
+                                 on_progress=_ai_progress, on_status=_ai_status)
+        except AnalysisError as e:
+            if not highlights:
+                raise  # nothing to cut at all: the app shows this text as the job error
+            ai = []
+            print(f"Ошибка ИИ: {e}")
+            print("Нейросеть не сработала, режу только твои таймкоды.")
         # skip AI moments that mostly repeat a typed one
         for h in ai or []:
             if not any(min(h["end"], m["end"]) - max(h["start"], m["start"]) > 0.5 * (h["end"] - h["start"])
                        for m in highlights):
                 highlights.append(h)
     emit("moments", {"moments": highlights})
-    emit("step", {"step": 1, "progress": 1})
+    emit("step", {"step": 1, "progress": 1, "note": ""})
     if not highlights:
-        print("No highlights found by AI.")
+        print("ИИ не нашёл подходящих моментов в этой серии.")
         return []
     _wait_if_paused(pause, cancel)
 

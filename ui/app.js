@@ -10,7 +10,7 @@ const S = {
 };
 const LAYERS = { subs: 'Субтитры', title: 'Заголовок', logo: 'Логотип' };
 const STEPS = ['Расшифровка', 'Поиск моментов', 'Монтаж и субтитры'];
-const MODELS = ['llama3.1', 'qwen2.5:14b', 'gemma2:9b', 'mistral'];
+const MODELS = ['qwen-uncensored', 'llama3.1', 'qwen2.5:14b', 'gemma2:9b', 'mistral'];
 const SAMPLE = 'ты ещё не понял с кем связался?'.split(' ');
 const SAFE = {
   tiktok: [[84, 36, 16, 44], [0, 85, 100, 15], [0, 0, 100, 7]],
@@ -407,14 +407,14 @@ function renderRun() {
     const state = cur.status === 'done' || i < cur.step ? 'done' : i === cur.step && cur.status === 'running' ? 'run' : '';
     let b = '', d = '';
     if (i === 0) { b = 'Whisper ' + esc(S.settings.whisper_model); d = cur.words ? `${cur.words} слов` : state === 'run' ? Math.round(cur.step_progress * 100) + '%' : ''; }
-    if (i === 1) { b = cur.moments.length ? `Найдено ${cur.moments.length} ${plural(cur.moments.length, 'момент', 'момента', 'моментов')}` : 'ИИ читает серию'; d = esc(S.settings.ollama_model); }
+    if (i === 1) { b = cur.moments.length ? `Найдено ${cur.moments.length} ${plural(cur.moments.length, 'момент', 'момента', 'моментов')}` : 'ИИ читает серию'; d = esc(S.settings.ollama_model) + (state === 'run' && cur.note ? ' · ' + esc(cur.note) : ''); }
     if (i === 2) { b = cur.moments.length ? `Клип ${Math.max(1, Math.min(cur.clip_index + 1, cur.moments.length))} из ${cur.moments.length}` : 'Ждёт'; d = `${cur.clips} готово`; }
     return `<div class="st ${state}"><div class="n">${state === 'done' ? '✓' : state === 'run' ? '●' : '○'} ${n}</div><b>${b}</b><div class="mute small">${d}</div>${state === 'run' ? `<div class="bar" style="margin:6px 0 0"><i style="width:${Math.round(cur.step_progress * 100)}%"></i></div>` : ''}</div>`;
   }).join('');
   const moments = cur.moments.length ? cur.moments.map(m => `<div class="moment ${m.status === 'run' ? 'run' : ''}"><span class="time">${fmtT(m.start)}–${fmtT(m.end)}</span>
       <div style="min-width:0"><b>${esc(m.title)}</b><div class="mute small">${esc(catLabel(m.category))}${m.why ? ' · ' + esc(m.why) : ''}</div></div>
       ${m.status === 'done' ? '<span class="pill g">готов</span>' : m.status === 'run' ? `<span class="pill p">монтаж ${Math.round((m.progress || 0) * 100)}%</span>` : '<span class="pill m">в очереди</span>'}</div>`).join('')
-    : `<div class="mute small">${cur.status === 'empty' ? 'ИИ не нашёл подходящих моментов. Попробуй другую модель или больше категорий.' : 'Моменты появятся после расшифровки.'}</div>`;
+    : `<div class="mute small">${cur.status === 'empty' ? 'ИИ прочитал серию и не нашёл подходящих моментов. Попробуй больше категорий или другую серию.' : cur.status === 'error' ? `<span style="color:var(--red)">ИИ не сработал: ${esc(cur.error)}</span>` : 'Моменты появятся после расшифровки.'}</div>`;
   box.innerHTML = head + `
   <div class="card job">
     <div style="display:flex;gap:14px;align-items:center"><div class="th" style="width:96px;${cur.thumb ? `background-image:url(${cur.thumb})` : ''}"><b>${cur.duration ? fmtT(cur.duration) : ''}</b></div>
@@ -624,11 +624,12 @@ function renderSettings() {
       <div class="row"><span>Видеокарта</span><span class="${g ? '' : 'mute'}">${g ? esc(g.name) + ` · ${g.total.toFixed(0)} ГБ` : 'не найдена (будет медленно на процессоре)'}</span></div>
       <div class="row"><span>Распознавание речи</span><select data-set="whisper_model">${[['large-v3', 'large-v3 · точнее (6+ ГБ)'], ['medium', 'medium · быстрее'], ['small', 'small · для слабых ПК']].map(([v, l]) => `<option value="${v}" ${v === st.whisper_model ? 'selected' : ''}>${l}</option>`).join('')}</select></div>
       <div class="row"><span>Ollama</span><span>${o.ok ? `<span class="dot"></span>работает · ${(o.models || []).length} моделей` : '<span class="dot off"></span>не запущена — открой Ollama'}</span></div>
+      <div class="row"><span>Память нейросети (контекст) <span class="mute small">больше = длиннее куски серии за раз</span></span><select data-num="num_ctx">${[[32768, '32k · лучше, нужно ~20 ГБ'], [16384, '16k · быстрее'], [8192, '8k · для слабых ПК']].map(([v, l]) => `<option value="${v}" ${v === +st.num_ctx ? 'selected' : ''}>${l}</option>`).join('')}</select></div>
       <div class="row"><span>Срез вшитых сабов <span class="mute small">сколько отрезать снизу</span></span><div style="display:flex;gap:10px;align-items:center;width:200px"><input type="range" min="8" max="35" step="1" value="${st.hardsub_band}" data-num="hardsub_band"><b id="vBand" class="small" style="width:46px">${st.hardsub_band}%</b></div></div>
       <div class="row"><span>Порог тишины</span><div style="display:flex;gap:10px;align-items:center;width:200px"><input type="range" min="0.8" max="5" step="0.1" value="${st.silence_gap}" data-num="silence_gap"><b id="vGap" class="small" style="width:46px">${st.silence_gap} с</b></div></div>
     </div>
   </div>
-  <div class="hint">Модель для ИИ выбирается в «Новой нарезке». Скачать новую: <code>ollama pull qwen2.5:14b</code> в командной строке.</div>`;
+  <div class="hint">Модель для ИИ выбирается в «Новой нарезке». По умолчанию это <code>qwen-uncensored</code> (Qwen 27B): она занимает видеокарту и оперативную память целиком и думает над серией несколько минут. Скачать другую: <code>ollama pull qwen2.5:14b</code> в командной строке.</div>`;
 }
 
 /* ------------------------------------------------------------------ events */

@@ -25,7 +25,8 @@ echo Make sure you have Ollama downloaded and installed from ollama.com!
 
 ollama --version >nul 2>&1
 if %errorlevel% equ 0 (
-    echo Ollama detected! Downloading Llama 3.1 model (this is a 4.7GB download and may take a while)...
+    echo The default AI model is the local Qwen 27B named "qwen-uncensored" (it must already be in "ollama list").
+    echo Ollama detected! Downloading the small spare model Llama 3.1 (this is a 4.7GB download and may take a while)...
     ollama pull llama3.1
 ) else (
     echo [WARNING] Ollama is not installed or not running. 

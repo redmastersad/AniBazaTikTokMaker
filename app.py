@@ -87,7 +87,8 @@ except Exception as _e:  # pywebview missing or broken -> open the UI in Edge/br
 import style as style_mod  # noqa: E402
 import tiktok_api  # noqa: E402
 import tiktok_queue  # noqa: E402
-from analyzer import CATEGORIES, DEFAULT_CATEGORIES  # noqa: E402
+from analyzer import (CATEGORIES, DEFAULT_CATEGORIES, DEFAULT_MODEL, DEFAULT_NUM_CTX, LEGACY_MODEL,  # noqa: E402
+                      AnalysisError, migrate_default_model, normalize_num_ctx)
 from main import (DEFAULT_OPTIONS, parse_episode_name, process_video,  # noqa: E402
                   read_clips_index, write_clips_index)
 from video_editor import Cancelled, grab_frame, probe_duration  # noqa: E402
@@ -98,7 +99,9 @@ AUDIO_EXT = (".mp3", ".wav", ".m4a", ".aac", ".ogg", ".flac")
 
 DEFAULT_SETTINGS = {
     "out_dir": os.path.join(APP_DIR, "output"),
-    "ollama_model": "llama3.1",
+    "ollama_model": DEFAULT_MODEL,
+    "num_ctx": DEFAULT_NUM_CTX,   # context window of the AI model: 8192 / 16384 / 32768
+    "model_migrated": False,      # an old llama3.1 setting was already moved to the new default once
     "whisper_model": "large-v3",
     "categories": list(DEFAULT_CATEGORIES),
     "clip_min": 25,
@@ -165,7 +168,33 @@ def load_settings() -> dict:
         s["style"]["logo"]["file"] = old_logo
     if not s.get("out_dir"):
         s["out_dir"] = DEFAULT_SETTINGS["out_dir"]
+    s["num_ctx"] = normalize_num_ctx(s.get("num_ctx"))
+    if "ollama_model" not in data:
+        s["model_migrated"] = True  # a fresh install already has the new default
     return s
+
+
+def migrate_model_setting(s: dict) -> bool:
+    """Settings saved by an older version say llama3.1: switch to the new default model once, and only if it
+    is installed in Ollama (one quick request). Returns True if the settings changed."""
+    if s.get("model_migrated"):
+        return False
+    if str(s.get("ollama_model", "")).removesuffix(":latest") != LEGACY_MODEL:
+        s["model_migrated"] = True
+        return True
+    try:
+        import httpx
+        r = httpx.get("http://localhost:11434/api/tags", timeout=1.5)
+        installed = [m["name"] for m in r.json().get("models", [])]
+    except Exception:
+        return False  # Ollama is off: try again on the next start
+    new = migrate_default_model(s["ollama_model"], installed)
+    if new == s["ollama_model"]:
+        return False  # the new model is not installed (yet): keep llama3.1
+    print(f"Нейросеть по умолчанию теперь {new} (было {s['ollama_model']}). Поменять можно в «Новой нарезке».")
+    s["ollama_model"] = new
+    s["model_migrated"] = True
+    return True
 
 
 def save_settings_file(s: dict):
@@ -214,7 +243,7 @@ class SystemStatus:
 
 
 # ------------------------------------------------------------------ processing queue
-STEP_WEIGHTS = (0.45, 0.10, 0.45)
+STEP_WEIGHTS = (0.30, 0.30, 0.40)  # the AI step is slow with a big local model
 
 
 class Jobs:
@@ -241,7 +270,7 @@ class Jobs:
                     "id": uuid.uuid4().hex[:10], "path": p, "file": os.path.basename(p),
                     "show": show, "episode": ep, "size": os.path.getsize(p), "duration": 0,
                     "thumb": None, "status": "queued", "step": -1, "step_progress": 0.0,
-                    "percent": 0.0, "moments": [], "clip_index": -1, "words": 0, "error": "",
+                    "percent": 0.0, "moments": [], "clip_index": -1, "words": 0, "error": "", "note": "",
                     "started": None, "finished": None, "clips": 0,
                     # hand-made input: ready subtitles instead of Whisper, typed timecodes instead of the AI
                     "subs_file": find_subtitles_for(p), "timecodes": "", "manual": [], "manual_plus_ai": True,
@@ -326,6 +355,7 @@ class Jobs:
         def on_event(kind, data):
             if kind == "step":
                 job["step"] = data["step"]
+                job["note"] = data.get("note", "") if data["step"] == 1 else ""
                 job["step_progress"] = data["progress"]
                 if "words" in data:
                     job["words"] = data["words"]
@@ -367,6 +397,11 @@ class Jobs:
         except Cancelled:
             job["status"] = "cancelled"
             print("Обработка отменена")
+        except AnalysisError as e:
+            # the AI could not work (Ollama off, no model, no memory...): the text is already for the user
+            job["status"] = "error"
+            job["error"] = str(e)[:600]
+            print(f"Ошибка ИИ: {e}")
         except Exception as e:
             job["status"] = "error"
             job["error"] = str(e)[:400]
@@ -505,6 +540,8 @@ class Api:
 
     # --- boot
     def init(self):
+        if migrate_model_setting(self._settings):
+            save_settings_file(self._settings)
         return {
             "settings": self._settings,
             "presets": style_mod.load_presets(),
@@ -576,6 +613,14 @@ class Api:
                 merged["style"] = style_mod.normalize_style(v)
             elif k in ("upload", "tiktok") and isinstance(v, dict):
                 merged[k].update(v)
+            elif k == "num_ctx":
+                merged[k] = normalize_num_ctx(v)
+            elif k == "ollama_model":
+                if v != merged.get(k):
+                    merged["model_migrated"] = True  # the user picked a model: never switch it for them again
+                merged[k] = v
+            elif k == "model_migrated":
+                merged[k] = bool(v) or merged.get(k, False)
             elif k in DEFAULT_SETTINGS:
                 merged[k] = v
         self._settings = merged
