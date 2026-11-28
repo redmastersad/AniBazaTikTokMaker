@@ -65,6 +65,7 @@ Launch `run_tiktok_ai.bat`. The window has six sections:
   - **↻ Перемонтировать** (card or player): change start, end and title of one clip and render it again with the current style. The file and its `clips.json` entry are replaced, the cached transcript is used; if it is missing the speech is recognised again (a notice is shown). Needs the source episode at its old path. It may run while episodes are being processed (heavy stages take turns). If the old file is busy (player, upload), the program retries for a few seconds; if it stays busy, the new clip is saved next to it as `<name>_новый.mp4`, the entry points to it and the old file is left alone.
 - **Публикация** — YouTube Shorts upload queue (Chrome robot) with title/description templates (`{название}`, `{тайтл}`, `{серия}`) and visibility.
 - **Настройки** — Whisper model, AI context size, silence threshold, custom music/logos/fonts, **Кодек** (Авто / NVENC / x264: auto uses `h264_nvenc` preset p5 when this FFmpeg has it and falls back to `libx264` if it is missing or the NVENC run fails) and **Качество** (CRF for x264 / CQ+1 for NVENC, 16–28, default 20).
+- **Музыка окна** — put any `.mp3`/`.m4a`/`.ogg` into `Assets/AppMusic` and the window plays it on a loop in the background; the «Музыка» button at the bottom of the sidebar turns it on/off (remembered). The folder is not in git and is never touched by the auto-update.
 
 Tests (no FFmpeg run on media): `python -m pytest tests`.
 
