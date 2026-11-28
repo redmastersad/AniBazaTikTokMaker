@@ -575,7 +575,7 @@ def plan_blocks(lines: List[dict], num_ctx: int, cats: List[str] | None = None,
 
 def dedupe_candidates(cands: List[dict]) -> List[dict]:
     """The same moment found in two overlapping blocks (or twice in one) is kept once, with the higher score.
-    Being found twice independently is a good sign, so the survivor gets a small bonus."""
+    Being found twice independently (by two different blocks) is a good sign: the survivor gets a small bonus."""
     uniq = []
     for c in sorted(cands, key=lambda c: -c["total"]):
         twin = None
@@ -588,7 +588,7 @@ def dedupe_candidates(cands: List[dict]) -> List[dict]:
                 break
         if twin is None:
             uniq.append(c)
-        elif not twin.get("agree"):
+        elif not twin.get("agree") and c.get("block") != twin.get("block"):  # two answers of one block do not count
             twin["agree"] = 1
             twin["total"] = round(twin["total"] + 0.5, 2)
     return uniq
@@ -914,6 +914,9 @@ def _analyze(lines, blocks, model_name, cats, min_len, max_len, max_clips, num_c
         })
         print(f"Found highlight: '{c['title']}' ({start:.1f}s - {end:.1f}s), score {c['total']}")
     result.sort(key=lambda x: x["start"])
+    if not result and failed:
+        # part of the episode was never read properly: this is a failure, not "nothing found"
+        raise AnalysisError(f"ИИ не смог разобрать {failed} из {total} частей серии и в остальных ничего не нашёл: {last_error}")
     if not result:
         print("ИИ прочитал серию и не нашёл сильных моментов.")
 

@@ -189,6 +189,15 @@ def test_ai_found_nothing_is_an_empty_list(fake, words):
     assert len(o.blocks) >= 2 and len(o.unloads) == 1
 
 
+def test_broken_block_and_nothing_found_is_a_failure(fake, words):
+    o = fake(moments=lambda ids, n: [])
+    o.queue += [answer("мусор"), answer("мусор")]  # the first block fails twice, the others find nothing
+    with pytest.raises(AnalysisError) as e:
+        analyzer.find_highlights(words)
+    assert "1 из" in str(e.value) and "JSON" in str(e.value)
+    assert len(o.unloads) == 1
+
+
 def test_one_broken_block_does_not_kill_the_analysis(fake, words, capsys):
     o = fake(moments=lambda ids, n: [moment(ids, 0.5)])
     o.queue += [answer("мусор"), answer("мусор")]  # the first block fails twice
@@ -224,16 +233,16 @@ def test_defaults():
 
 # ------------------------------------------------------------------ dedupe / diversity
 
-def cand(start, end, total, llm=8.0, category="hype", l0=None, key=None, l1=None):
+def cand(start, end, total, llm=8.0, category="hype", l0=None, key=None, l1=None, block=1):
     l0 = int(start) if l0 is None else l0
     l1 = int(end) if l1 is None else l1
     return {"start": float(start), "end": float(end), "total": float(total), "llm": llm, "category": category,
-            "l0": l0, "l1": l1, "key": l1 - 1 if key is None else key, "audio": 0.0, "title": f"t{start}", "why": ""}
+            "l0": l0, "l1": l1, "key": l1 - 1 if key is None else key, "audio": 0.0, "block": block, "title": f"t{start}", "why": ""}
 
 
 def test_dedupe_keeps_the_higher_score():
     low = cand(100, 140, 7.0)
-    high = cand(110, 150, 9.0)      # the same moment seen from the neighbour block
+    high = cand(110, 150, 9.0, block=2)      # the same moment seen from the neighbour block
     other = cand(400, 440, 6.0)
     uniq = analyzer.dedupe_candidates([low, other, high])
     assert [c["start"] for c in uniq] == [110.0, 400.0]
@@ -244,8 +253,10 @@ def test_dedupe_short_clip_inside_a_long_one_and_same_key_line():
     long, short = cand(100, 160, 8.0), cand(120, 135, 9.0)
     assert [c["start"] for c in analyzer.dedupe_candidates([long, short])] == [120.0]
     a = cand(100, 130, 8.0, l0=10, key=20, l1=21)
-    b = cand(125, 160, 7.0, l0=19, key=20, l1=30)   # barely overlaps in time, but the same punchline
+    b = cand(125, 160, 7.0, l0=19, key=20, l1=30, block=2)   # barely overlaps in time, but the same punchline
     assert [c["total"] for c in analyzer.dedupe_candidates([a, b])] == [8.5]
+    same_block = analyzer.dedupe_candidates([cand(100, 140, 8.0), cand(110, 150, 7.0)])
+    assert [c["total"] for c in same_block] == [8.0], "two answers of one block give no bonus"
 
 
 def test_diversity_not_five_clips_from_one_scene():
