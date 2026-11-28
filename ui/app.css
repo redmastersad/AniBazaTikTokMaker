@@ -277,3 +277,11 @@ input[type=color]::-webkit-color-swatch{border:1px solid #444;border-radius:var(
   *,*:before,*:after{animation:none!important;transition:none!important;scroll-behavior:auto!important}
   .clip:hover{transform:none}
 }
+
+/* иконки и пустые состояния */
+.card.empty.bare{border:0;background:none}
+.lay .e svg{width:16px;height:16px;display:block}
+.play svg{width:20px;height:20px;fill:#fff;stroke:#fff;margin-left:2px}
+.upd svg{vertical-align:-3px;margin-right:6px;width:15px;height:15px}
+.btn.sm.ghost svg{width:14px;height:14px}
+.eitem .btn.ghost{padding:5px 7px}

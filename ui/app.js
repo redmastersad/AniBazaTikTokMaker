@@ -271,7 +271,7 @@ function renderSys() {
     ? `<div class="t"><span><span class="dot"></span>${esc(g.name)}</span><span>${g.used.toFixed(1)}/${g.total.toFixed(0)} ГБ</span></div><div class="bar"><i style="width:${Math.round(g.used / g.total * 100)}%"></i></div>`
     : `<div class="t"><span><span class="dot off"></span>Видеокарта не найдена</span></div><div style="height:10px"></div>`) +
     `<div class="t"><span><span class="dot ${o.ok && has ? '' : 'off'}"></span>Ollama · ${esc(model)}</span><span>${!o.ok ? 'выкл' : has ? 'готов' : 'нет модели'}</span></div>` +
-    (S.upd && S.upd.available ? `<div class="upd" data-act="update">⟳ Есть обновление — обновить</div>`
+    (S.upd && S.upd.available ? `<div class="upd" data-act="update">${ico('refresh')}Есть обновление — обновить</div>`
       : S.upd && S.upd.version ? `<div class="t ver"><span>Версия ${esc(S.upd.version)}</span></div>` : '');
 }
 async function checkUpdate() {
@@ -283,7 +283,7 @@ async function checkUpdate() {
 function renderBadges() {
   const jobs = S.prog.jobs, q = jobs.filter(j => j.status === 'queued').length;
   $('#bQueue').textContent = q && !S.prog.running ? q : '';
-  $('#bRun').textContent = S.prog.running ? (S.prog.paused ? '❚❚' : jobs.filter(j => j.status === 'queued' || j.status === 'running').length) : '';
+  $('#bRun').textContent = S.prog.running ? (S.prog.paused ? 'II' : jobs.filter(j => j.status === 'queued' || j.status === 'running').length) : '';
   $('#bClips').textContent = S.clips.length || '';
   const u = (S.prog.uploads.items || []).filter(x => x.status === 'queued' || x.status === 'running').length;
   $('#bUp').textContent = u || '';
@@ -327,14 +327,14 @@ function renderNew() {
           <div><div class="mute">Слов на экране</div><b>${st.style.subs.words}</b></div>
         </div>
       </div>
-      <div class="row" style="margin-top:10px"><span>Музыка</span><div style="display:flex;gap:6px"><select data-set="music" style="min-width:0;max-width:190px"><option value="">Без музыки</option>${S.music.map(m => `<option ${m === st.music ? 'selected' : ''}>${esc(m)}</option>`).join('')}</select><button class="btn sm" data-act="pickmusic" title="Добавить свой трек">＋</button></div></div>
+      <div class="row" style="margin-top:10px"><span>Музыка</span><div style="display:flex;gap:6px"><select data-set="music" style="min-width:0;max-width:190px"><option value="">Без музыки</option>${S.music.map(m => `<option ${m === st.music ? 'selected' : ''}>${esc(m)}</option>`).join('')}</select><button class="btn sm" data-act="pickmusic" title="Добавить свой трек">${ico('plus')}</button></div></div>
       <div class="row" style="gap:12px"><span class="mute small" style="white-space:nowrap">Громкость</span><input type="range" min="-40" max="0" step="1" value="${st.music_volume}" data-num="music_volume"><span class="small" id="vVol" style="white-space:nowrap">${st.music_volume} дБ</span></div>
       <div class="row"><span>Вырезать тишину <span class="mute small">&gt; ${st.silence_gap} сек</span></span><div class="tg ${st.remove_silence ? 'on' : ''}" data-tg="remove_silence"></div></div>
       <div class="row"><span>Зеркалить кадр <span class="mute small">против копирайта</span></span><div class="tg ${st.mirror ? 'on' : ''}" data-tg="mirror"></div></div>
       <div class="row"><span>Срезать вшитые сабы <span class="mute small">низ кадра ${st.hardsub_band}%</span></span><div class="tg ${st.cut_hardsubs ? 'on' : ''}" data-tg="cut_hardsubs"></div></div>
       <div class="row"><span>Цвет, зерно, виньетка</span><div class="tg ${st.filters ? 'on' : ''}" data-tg="filters"></div></div>
       <div class="row"><span>Нейросеть</span><select data-set="ollama_model" style="min-width:0;max-width:190px">${models.map(m => `<option value="${esc(m)}" ${m === st.ollama_model ? 'selected' : ''}>${esc(m)}${installed.length && !installed.includes(m) ? ' (не скачана)' : ''}</option>`).join('')}</select></div>
-      <div class="row"><span>Папка для клипов</span><span class="btn sm" data-act="outdir" title="${esc(st.out_dir)}" style="max-width:190px;overflow:hidden;text-overflow:ellipsis">📁 ${esc(st.out_dir.split(/[\\/]/).pop() || st.out_dir)}</span></div>
+      <div class="row"><span>Папка для клипов</span><span class="btn sm" data-act="outdir" title="${esc(st.out_dir)}" style="max-width:190px;overflow:hidden;text-overflow:ellipsis">${ico('folder')}${esc(st.out_dir.split(/[\\/]/).pop() || st.out_dir)}</span></div>
     </div>
   </div>`;
   renderQueue(); refreshPreviews();
@@ -351,15 +351,15 @@ function renderQueue() {
     <div class="ep"><div class="th" style="${j.thumb ? `background-image:url(${j.thumb})` : ''}"><b>${j.duration ? fmtT(j.duration) : '…'}</b></div>
       <div style="min-width:0"><b>${esc(epName(j))}</b><div class="mute small" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(j.path)} · ${fmtSize(j.size)}</div>
         <div class="epx">
-          <span class="chip ${j.subs_file ? 'on' : ''}" data-subs="${j.id}" title="${j.subs_file ? esc(j.subs_file) : 'Готовые .ass / .srt вместо распознавания речи'}">💬 ${j.subs_file ? esc(j.subs_file.split(/[\\/]/).pop()) : 'Свои субтитры'}${j.subs_file ? `<i data-nosubs="${j.id}" title="Убрать, распознать речь">×</i>` : ''}</span>
-          <span class="chip ${j.manual.length ? 'on' : ''}" data-tc="${j.id}" title="Свои моменты вместо выбора нейросетью">⏱ ${j.manual.length ? `Таймкоды: ${j.manual.length}` : 'Таймкоды вручную'}</span>
+          <span class="chip ${j.subs_file ? 'on' : ''}" data-subs="${j.id}" title="${j.subs_file ? esc(j.subs_file) : 'Готовые .ass / .srt вместо распознавания речи'}">${ico('chat')}${j.subs_file ? esc(j.subs_file.split(/[\\/]/).pop()) : 'Свои субтитры'}${j.subs_file ? `<i data-nosubs="${j.id}" title="Убрать, распознать речь">×</i>` : ''}</span>
+          <span class="chip ${j.manual.length ? 'on' : ''}" data-tc="${j.id}" title="Свои моменты вместо выбора нейросетью">${ico('clock')}${j.manual.length ? `Таймкоды: ${j.manual.length}` : 'Таймкоды вручную'}</span>
         </div></div>
       <span class="chip">${j.manual.length && !j.manual_plus_ai ? `${j.manual.length} ${plural(j.manual.length, 'клип', 'клипа', 'клипов')}` : j.manual.length ? `${j.manual.length} + до ${S.settings.max_clips} клипов` : `до ${S.settings.max_clips} клипов`}</span><span class="x" data-rm="${j.id}" title="Убрать">×</span></div>`).join('')
-    : `<div class="empty" style="padding:20px"><div>Очередь пустая. Добавь серии кнопкой или перетаскиванием.</div></div>`;
+    : emptyHTML('inbox', 'Очередь пустая', 'Добавь серии кнопкой или перетаскиванием.');
   const b = $('#startBtn');
   if (b) {
     b.disabled = !jobs.length;
-    b.textContent = S.prog.running ? (jobs.length ? `✦ Добавить ${jobs.length} в обработку` : 'Идёт обработка…') : jobs.length ? `✦ Нарезать ${jobs.length} ${plural(jobs.length, 'серию', 'серии', 'серий')}` : '✦ Нарезать';
+    b.innerHTML = S.prog.running ? (jobs.length ? `${ico('spark')}Добавить ${jobs.length} в обработку` : 'Идёт обработка…') : jobs.length ? `${ico('spark')}Нарезать ${jobs.length} ${plural(jobs.length, 'серию', 'серии', 'серий')}` : `${ico('spark')}Нарезать`;
   }
 }
 
@@ -399,7 +399,7 @@ function renderStyle() {
       <div class="tips">
         <div>Перетащи мышкой или двигай стрелками ←↑→↓ (Shift — шаг больше)</div>
         <div><span class="dot" style="background:var(--cyan);box-shadow:none"></span>липнет к центру</div>
-        <div><span class="dot" style="background:#ff7a7a;box-shadow:none"></span>тут площадка закрывает видео кнопками</div>
+        <div><span class="dot" style="background:var(--red);box-shadow:none"></span>тут площадка закрывает видео кнопками</div>
         <div class="seg" id="safeSeg"><span data-safe="tiktok">TikTok</span><span data-safe="shorts">Shorts</span><span data-safe="">Нет</span></div>
       </div>
     </div>
@@ -418,7 +418,7 @@ function renderPresets() {
 function renderLayers() {
   const box = $('#layers'); if (!box) return;
   const st = S.settings.style, icons = { subs: 'Аа', title: 'T', logo: '◆' };
-  box.innerHTML = Object.entries(LAYERS).map(([id, label]) => `<div class="lay ${S.layer === id ? 'on' : ''}" data-layer-pick="${id}"><i>${icons[id]}</i>${label}${id === 'title' ? ' <span class="mute small">от ИИ</span>' : ''}<span class="e ${st[id].visible ? '' : 'off'}" data-vis="${id}" title="Показать/скрыть">${st[id].visible ? '👁' : '⊘'}</span></div>`).join('');
+  box.innerHTML = Object.entries(LAYERS).map(([id, label]) => `<div class="lay ${S.layer === id ? 'on' : ''}" data-layer-pick="${id}"><i>${icons[id]}</i>${label}${id === 'title' ? ' <span class="mute small">от ИИ</span>' : ''}<span class="e ${st[id].visible ? '' : 'off'}" data-vis="${id}" title="Показать/скрыть">${ico(st[id].visible ? 'eye' : 'eyeoff')}</span></div>`).join('');
 }
 function renderFontList() {
   const box = $('#fontList'); if (!box) return;
@@ -426,15 +426,15 @@ function renderFontList() {
     $('#fontSec').textContent = 'Логотип';
     const cur = S.settings.style.logo.file;
     box.innerHTML = S.logos.map((l, i) => `<div class="font ${(cur || S.logos[0]) === l ? 'on' : ''}" data-logo="${esc(l)}"><span style="font-size:13px">${esc(l.replace(/\.png$/i, ''))}</span></div>`).join('') +
-      `<button class="btn" data-act="picklogo" style="width:100%;margin-top:4px">＋ Загрузить PNG</button><div class="hint" style="margin-top:6px">Лучше PNG с прозрачным фоном</div>`;
+      `<button class="btn" data-act="picklogo" style="width:100%;margin-top:4px">${ico('plus')}Загрузить PNG</button><div class="hint" style="margin-top:6px">Лучше PNG с прозрачным фоном</div>`;
     return;
   }
   $('#fontSec').textContent = 'Шрифт';
   const L = S.settings.style[S.layer];
   const sample = esc(caseText(S.layer === 'title' ? 'Годзё' : 'Ты ещё', L.case));
   box.innerHTML = S.fonts.map(f => { ensureFont(f.name); return `<div class="font ${f.name === L.font ? 'on' : ''}" data-font="${esc(f.name)}"><span style="font-family:'${esc(f.name)}'">${sample}</span><span class="mute small">${esc(f.name)}${f.cyrillic ? '' : ' · без кириллицы'}</span></div>`; }).join('') +
-    `<button class="btn" data-act="sysfonts" style="width:100%;margin-top:4px">🖥 Шрифты Windows</button>
-     <button class="btn" data-act="pickfont" style="width:100%;margin-top:6px">＋ Загрузить свой .ttf / .otf</button>
+    `<button class="btn" data-act="sysfonts" style="width:100%;margin-top:4px">${ico('monitor')}Шрифты Windows</button>
+     <button class="btn" data-act="pickfont" style="width:100%;margin-top:6px">${ico('plus')}Загрузить свой .ttf / .otf</button>
      <div class="hint" style="margin-top:6px">Шрифт вшивается в ролик сам — ставить его в Windows не нужно</div>`;
 }
 function slider(label, key, val, min, max, step, unit = '') {
@@ -571,7 +571,7 @@ function scrollLog() { const l = $('#log'); if (l) l.scrollTop = l.scrollHeight;
 
 /* ------------------------------------------------------------------ CLIPS */
 async function loadClips() {
-  if (S.screen === 'clips' && !S.clips.length) $('#s-clips').innerHTML = `<div class="head"><div><h1>Готовые клипы</h1><div class="sub">Загружаю…</div></div></div>`;
+  if (S.screen === 'clips' && !S.clips.length) $('#s-clips').innerHTML = `<div class="head"><div><h1>Готовые клипы</h1><div class="sub">Загружаю…</div></div></div><div class="scroll" style="flex:1"><div class="clips">${'<div class="sk clipsk"></div>'.repeat(8)}</div></div>`;
   let r;
   try { r = await api().clips(); } catch (e) { S.clipsFailed = true; if (S.screen === 'clips') renderClips(); return; }
   S.clipsFailed = false; S.clips = r.items; S.clipsDir = r.out_dir;
@@ -589,16 +589,16 @@ function renderClips() {
     <div class="filters"><span class="${S.clipFilter === 'all' ? 'on' : ''}" data-cf="all">Все · ${S.clips.length}</span>${groups.length > 1 ? groups.map(g => `<span class="${S.clipFilter === g ? 'on' : ''}" data-cf="${esc(g)}">${esc(g)}</span>`).join('') : ''}</div></div>
   <div class="bulk"><b>${sel.length ? 'Выбрано ' + sel.length : 'Ничего не выбрано'}</b><span class="mute small">${sel.length ? '· ' + fmtT(selDur) : '· кликни по галочке на клипе'}</span><span style="flex:1"></span>
     <button class="btn sm" data-act="selall">${list.length && list.every(c => S.clipSel.has(c.file)) ? 'Снять все' : 'Выбрать все'}</button>
-    <button class="btn sm" data-act="openfolder">📂 Открыть папку</button>
-    <button class="btn sm danger" data-act="delclips" ${sel.length ? '' : 'disabled'}>🗑 Удалить</button>
-    <button class="btn sm" data-act="totiktok" ${sel.length ? '' : 'disabled'}>♪ В TikTok ${sel.length || ''}</button>
-    <button class="btn p sm" data-act="publish" ${sel.length ? '' : 'disabled'}>▲ YouTube ${sel.length || ''}</button></div>
+    <button class="btn sm" data-act="openfolder">${ico('folderopen')}Открыть папку</button>
+    <button class="btn sm danger" data-act="delclips" ${sel.length ? '' : 'disabled'}>${ico('trash')}Удалить</button>
+    <button class="btn sm" data-act="totiktok" ${sel.length ? '' : 'disabled'}>${ico('music')}В TikTok ${sel.length || ''}</button>
+    <button class="btn p sm" data-act="publish" ${sel.length ? '' : 'disabled'}>${ico('upload')}YouTube ${sel.length || ''}</button></div>
   ${list.length ? `<div class="scroll" style="flex:1"><div class="clips">${list.map(c => `
     <div class="clip ${S.clipSel.has(c.file) ? 'sel' : ''}" data-clip="${esc(c.file)}">
       <div class="ph" style="${c.thumb ? `background-image:url(${c.thumb})` : ''}"><i class="ck ${S.clipSel.has(c.file) ? 'on' : ''}" data-ck="${esc(c.file)}"></i><span class="dur">${fmtT(c.duration)}</span>
-        ${c.upload ? `<span class="upb pill ${c.upload === 'done' ? 'g' : c.upload === 'error' ? 'r' : 'p'}">${{ done: 'на YouTube', error: 'ошибка заливки', queued: 'в очереди', running: 'заливается' }[c.upload]}</span>` : ''}${c.tiktok ? `<span class="pill ${c.tiktok === 'done' ? 'g' : c.tiktok === 'error' ? 'r' : 'p'}" style="position:absolute;bottom:10px;right:10px;z-index:3">${{ done: 'в TikTok', error: 'TikTok: ошибка', queued: 'TikTok: очередь', running: 'TikTok…', download: 'TikTok…' }[c.tiktok]}</span>` : ''}<div class="play">▶</div></div>
+        ${c.upload ? `<span class="upb pill ${c.upload === 'done' ? 'g' : c.upload === 'error' ? 'r' : 'p'}">${{ done: 'на YouTube', error: 'ошибка заливки', queued: 'в очереди', running: 'заливается' }[c.upload]}</span>` : ''}${c.tiktok ? `<span class="pill ${c.tiktok === 'done' ? 'g' : c.tiktok === 'error' ? 'r' : 'p'}" style="position:absolute;bottom:10px;right:10px;z-index:3">${{ done: 'в TikTok', error: 'TikTok: ошибка', queued: 'TikTok: очередь', running: 'TikTok…', download: 'TikTok…' }[c.tiktok]}</span>` : ''}<div class="play">${ico('play')}</div></div>
       <div class="info"><b title="${esc(c.why || '')}">${esc(c.title)}</b><span class="score">${stars(c.score)} ${esc(catLabel(c.category))}</span></div></div>`).join('')}</div></div>`
-    : `<div class="card empty"><b>Клипов пока нет</b><div>Готовые шортсы появятся здесь сразу после монтажа.</div></div>`}`;
+    : S.clipsFailed ? emptyHTML('alert', 'Не получилось загрузить клипы', 'Проверь папку для клипов в «Настройках» и открой раздел заново.') : emptyHTML('clip', 'Клипов пока нет', 'Готовые шортсы появятся здесь сразу после монтажа.')}`;
 }
 
 /* ------------------------------------------------------------------ UPLOAD */
@@ -611,7 +611,7 @@ function renderUp(force) {
       : it.status === 'error' ? `<span class="pill r" title="${esc(it.detail)}">ошибка</span>` : '<span class="pill m">в очереди</span>';
   $('#s-up').innerHTML = `
   <div class="head"><div><h1>Публикация</h1><div class="sub">Робот сам заливает клипы в YouTube Shorts по очереди</div></div>
-    <div style="display:flex;gap:10px"><button class="btn" data-act="clearup">Убрать опубликованные</button><button class="btn p" data-act="upstart" ${S.prog.uploads.running || !items.some(i => i.status === 'queued') ? 'disabled' : ''}>${S.prog.uploads.running ? 'Заливаю…' : '▲ Запустить очередь'}</button></div></div>
+    <div style="display:flex;gap:10px"><button class="btn" data-act="clearup">Убрать опубликованные</button><button class="btn p" data-act="upstart" ${S.prog.uploads.running || !items.some(i => i.status === 'queued') ? 'disabled' : ''}>${S.prog.uploads.running ? 'Заливаю…' : `${ico('upload')}Запустить очередь`}</button></div></div>
   <div class="split">
     <div class="card scroll">
       <div class="up" style="padding:14px 16px"><span class="sec" style="margin:0">Название и описание</span><span class="sec" style="margin:0">Статус</span><span></span></div>
@@ -619,8 +619,8 @@ function renderUp(force) {
         <div style="display:flex;flex-direction:column;gap:6px;min-width:0"><input class="inp" value="${esc(it.title)}" data-upf="title" data-id="${it.id}" ${it.status === 'running' || it.status === 'done' ? 'disabled' : ''} maxlength="100">
           <div class="mute small" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title="${esc(it.description)}">${esc(it.file)} · ${esc(it.description.split('\n')[0])}</div></div>
         <div>${pill(it)}</div>
-        <div style="display:flex;gap:6px;justify-content:flex-end">${it.status === 'error' ? `<button class="btn sm" data-retry="${it.id}" title="${esc(it.detail)}">↻</button>` : ''}${it.status !== 'running' ? `<button class="btn sm ghost" data-uprm="${it.id}" title="Убрать">×</button>` : ''}</div>
-      </div>`).join('') : `<div class="empty"><b>Очередь пустая</b><div>Отметь клипы в «Готовых клипах» и нажми «Опубликовать».</div></div>`}
+        <div style="display:flex;gap:6px;justify-content:flex-end">${it.status === 'error' ? `<button class="btn sm" data-retry="${it.id}" title="${esc(it.detail)}">${ico('refresh')}</button>` : ''}${it.status !== 'running' ? `<button class="btn sm ghost" data-uprm="${it.id}" title="Убрать">×</button>` : ''}</div>
+      </div>`).join('') : emptyHTML('upload', 'Очередь пустая', 'Отметь клипы в «Готовых клипах» и нажми «YouTube».', 'bare')}
     </div>
     <div style="display:flex;flex-direction:column;gap:14px;min-height:0">
       <div class="card" style="padding:18px"><div class="sec">Аккаунт YouTube</div>
@@ -646,7 +646,7 @@ async function loadTT(refresh) {
 }
 function renderTT(force) {
   if (S.screen !== 'tt') return;
-  if (!S.tt) { $('#s-tt').innerHTML = `<div class="head"><div><h1>TikTok</h1><div class="sub">Загружаю…</div></div></div>`; loadTT(); return; }
+  if (!S.tt) { $('#s-tt').innerHTML = `<div class="head"><div><h1>TikTok</h1><div class="sub">Загружаю…</div></div></div><div class="split"><div class="card scroll"><div class="sk rowsk"></div><div class="sk rowsk"></div><div class="sk rowsk"></div></div><div class="rcol"><div class="sk" style="height:110px"></div><div class="sk" style="height:200px"></div></div></div>`; loadTT(); return; }
   if (!force && S.ttFocus) return;
   const q = S.prog.tiktok || { items: [] }, items = q.items || [], a = S.tt, ts = S.settings.tiktok;
   const active = items.filter(i => ['queued', 'running', 'download'].includes(i.status)).length;
@@ -667,22 +667,22 @@ function renderTT(force) {
   $('#s-tt').innerHTML = `
   <div class="head"><div><h1>TikTok</h1><div class="sub">${esc(q.note || 'Видео заливаются в TikTok по очереди через официальный API')}</div></div>
     <div style="display:flex;gap:10px"><button class="btn" data-act="ttclear">Убрать готовые</button>
-      ${q.running ? '<button class="btn" data-act="ttstop">❚❚ Стоп после текущего</button>' : `<button class="btn p" data-act="ttstart" ${active && a.logged && (ts.mode !== 'post' || ts.privacy) ? '' : 'disabled'}>▲ Запустить очередь</button>`}</div></div>
+      ${q.running ? `<button class="btn" data-act="ttstop">${ico('pause')}Стоп после текущего</button>` : `<button class="btn p" data-act="ttstart" ${active && a.logged && (ts.mode !== 'post' || ts.privacy) ? '' : 'disabled'}>${ico('upload')}Запустить очередь</button>`}</div></div>
   <div class="split">
     <div class="card scroll">
       <div class="up" style="padding:14px 16px"><span class="sec" style="margin:0">Подпись</span><span class="sec" style="margin:0">Статус</span><span></span></div>
       ${items.length ? items.map(it => `<div class="up">
         <div style="display:flex;flex-direction:column;gap:6px;min-width:0"><textarea rows="2" data-ttf="caption" data-id="${it.id}" ${['running', 'download', 'done'].includes(it.status) ? 'disabled' : ''} maxlength="2200">${esc(it.caption)}</textarea>
-          <div class="mute small" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title="${esc(it.path)}">${esc(src[it.source] || '')} · ${esc(it.file)}${it.status === 'error' ? ' · <span style="color:#ff7a7a">' + esc(it.detail) + '</span>' : ''}</div>
+          <div class="mute small" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title="${esc(it.path)}">${esc(src[it.source] || '')} · ${esc(it.file)}${it.status === 'error' ? ' · <span style="color:var(--red)">' + esc(it.detail) + '</span>' : ''}</div>
           ${it.status === 'running' ? `<div class="bar"><i style="width:${Math.round((it.progress || 0) * 100)}%"></i></div>` : ''}</div>
         <div>${pill(it)}</div>
-        <div style="display:flex;gap:6px;justify-content:flex-end">${it.status === 'error' ? `<button class="btn sm" data-ttretry="${it.id}" title="${esc(it.detail)}">↻</button>` : ''}${!['running', 'download'].includes(it.status) ? `<button class="btn sm ghost" data-ttrm="${it.id}" title="Убрать">×</button>` : ''}</div>
-      </div>`).join('') : `<div class="empty"><b>Очередь пустая</b><div>Добавь папку, ссылку на Google Диск или отметь клипы в «Готовых клипах» → «В TikTok».</div></div>`}
+        <div style="display:flex;gap:6px;justify-content:flex-end">${it.status === 'error' ? `<button class="btn sm" data-ttretry="${it.id}" title="${esc(it.detail)}">${ico('refresh')}</button>` : ''}${!['running', 'download'].includes(it.status) ? `<button class="btn sm ghost" data-ttrm="${it.id}" title="Убрать">×</button>` : ''}</div>
+      </div>`).join('') : emptyHTML('music', 'Очередь пустая', 'Добавь папку, ссылку на Google Диск или отметь клипы в «Готовых клипах» → «В TikTok».', 'bare')}
     </div>
     <div class="scroll" style="display:flex;flex-direction:column;gap:14px;min-height:0">
       <div class="card" style="padding:18px"><div class="sec">Аккаунт TikTok</div>${acc}</div>
       <div class="card" style="padding:18px;display:flex;flex-direction:column;gap:10px"><div class="sec">Добавить видео</div>
-        <div style="display:flex;gap:8px"><button class="btn sm" data-act="ttfolder" style="flex:1">📂 Папка</button><button class="btn sm" data-act="ttfiles" style="flex:1">🎞 Файлы</button><button class="btn sm" data-act="goclips" style="flex:1">Готовые клипы</button></div>
+        <div style="display:flex;gap:8px"><button class="btn sm" data-act="ttfolder" style="flex:1">${ico('folderopen')}Папка</button><button class="btn sm" data-act="ttfiles" style="flex:1">${ico('film')}Файлы</button><button class="btn sm" data-act="goclips" style="flex:1">Готовые клипы</button></div>
         <div class="kv" style="margin-top:4px"><span>Ссылка на папку Google Диска</span></div>
         <div style="display:flex;gap:8px"><input class="inp" id="ttGd" placeholder="https://drive.google.com/drive/folders/…"><button class="btn p sm" data-act="ttgdrive">Залить</button></div>
         <div class="hint">Папка должна быть открыта «всем, у кого есть ссылка». Видео пойдут по порядку имён: 01, 02, 03…</div></div>
@@ -691,7 +691,7 @@ function renderTT(force) {
         <div class="hint">${ts.mode === 'draft' ? 'Видео придёт в TikTok на телефоне (входящие), там добавишь звук и опубликуешь. TikTok держит не больше 5 неопубликованных черновиков за сутки.' : 'Пока TikTok не проверил приложение, можно только «Только я» и только с приватного аккаунта. Около 15 постов в день.'}</div>
         ${ts.mode === 'post' ? `<div class="kv"><span>Кто увидит</span></div>
           <div class="seg" style="flex-wrap:wrap">${(opts.length ? opts : ['SELF_ONLY']).map(o => `<span class="${ts.privacy === o ? 'on' : ''}" data-ttpriv="${o}">${TT_PRIV[o] || o}</span>`).join('')}</div>
-          ${ts.privacy ? '' : '<div class="hint" style="color:#ff7a7a">Выбери, кто увидит видео</div>'}
+          ${ts.privacy ? '' : '<div class="hint" style="color:var(--red)">Выбери, кто увидит видео</div>'}
           <div class="row"><span>Комментарии</span><i class="tg ${ts.allow_comments && !a.comment_disabled ? 'on' : ''}" data-act="ttcomments"></i></div>
           <div class="hint">Публикуя, ты соглашаешься с <span class="var" data-link="https://www.tiktok.com/legal/page/global/music-usage-confirmation/en">Music Usage Confirmation</span> TikTok.</div>` : ''}
         <div class="kv" style="margin-top:4px"><span>Подпись для новых видео</span></div><textarea rows="3" data-tttpl="caption_tpl">${esc(ts.caption_tpl)}</textarea>
@@ -745,10 +745,10 @@ function renderSettings() {
   <div class="head"><div><h1>Настройки</h1><div class="sub">Всё сохраняется само</div></div></div>
   <div class="scroll" style="flex:1"><div class="setgrid">
     <div class="card" style="padding:18px 20px"><div class="sec">Файлы</div>
-      <div class="row"><span>Папка для клипов</span><button class="btn sm" data-act="outdir" style="max-width:320px;overflow:hidden;text-overflow:ellipsis">📁 ${esc(st.out_dir)}</button></div>
-      <div class="row"><span>Своя музыка</span><button class="btn sm" data-act="pickmusic">＋ Добавить трек</button></div>
-      <div class="row"><span>Свой логотип</span><button class="btn sm" data-act="picklogo">＋ Загрузить PNG</button></div>
-      <div class="row"><span>Свой шрифт</span><button class="btn sm" data-act="pickfont">＋ .ttf / .otf</button></div>
+      <div class="row"><span>Папка для клипов</span><button class="btn sm" data-act="outdir" style="max-width:320px;overflow:hidden;text-overflow:ellipsis">${ico('folder')}${esc(st.out_dir)}</button></div>
+      <div class="row"><span>Своя музыка</span><button class="btn sm" data-act="pickmusic">${ico('plus')}Добавить трек</button></div>
+      <div class="row"><span>Свой логотип</span><button class="btn sm" data-act="picklogo">${ico('plus')}Загрузить PNG</button></div>
+      <div class="row"><span>Свой шрифт</span><button class="btn sm" data-act="pickfont">${ico('plus')}.ttf / .otf</button></div>
     </div>
     <div class="card" style="padding:18px 20px"><div class="sec">Нейросети</div>
       <div class="row"><span>Видеокарта</span><span class="${g ? '' : 'mute'}">${g ? esc(g.name) + ` · ${g.total.toFixed(0)} ГБ` : 'не найдена (будет медленно на процессоре)'}</span></div>
