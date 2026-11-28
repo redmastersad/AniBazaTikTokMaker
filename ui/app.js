@@ -20,7 +20,42 @@ const SAFE = {
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const api = () => window.pywebview.api;
+/* Все вызовы Python идут через обёртку: сбой попадает в баннер ошибки (по-русски), а не пропадает молча. */
+const API_RU = {
+  init: 'загрузить программу', pick_videos: 'добавить серии', start: 'запустить нарезку', pause: 'поставить на паузу', resume: 'продолжить', cancel: 'отменить обработку',
+  queue_remove: 'убрать серию', queue_clear_finished: 'очистить список', job_pick_subs: 'прикрепить субтитры', job_clear_subs: 'убрать субтитры', job_set_timecodes: 'сохранить таймкоды',
+  pick_out_dir: 'выбрать папку', pick_music: 'добавить трек', pick_logo: 'добавить логотип', pick_font: 'добавить шрифт', system_fonts: 'прочитать шрифты Windows', add_system_font: 'добавить шрифт',
+  save_settings: 'сохранить настройки', save_preset: 'сохранить пресет', delete_preset: 'удалить пресет', clips: 'загрузить список клипов', open_clip: 'открыть клип', open_folder: 'открыть папку',
+  delete_clips: 'удалить клипы', open_url: 'открыть ссылку', upload_enqueue: 'поставить клипы в очередь на YouTube', upload_start: 'запустить заливку на YouTube', upload_update: 'изменить запись в очереди',
+  upload_remove: 'убрать из очереди', upload_clear_done: 'очистить очередь', yt_login: 'войти в YouTube', update_now: 'обновить программу',
+  tt_account: 'получить данные TikTok', tt_save_keys: 'сохранить ключи TikTok', tt_login: 'войти в TikTok', tt_add_folder: 'добавить папку в TikTok', tt_add_files: 'добавить файлы в TikTok',
+  tt_add_gdrive: 'прочитать Google Диск', tt_add_clips: 'поставить клипы в очередь TikTok', tt_start: 'запустить заливку в TikTok', tt_stop: 'остановить заливку', tt_clear_done: 'убрать готовые',
+  tt_update: 'изменить запись в очереди TikTok', tt_remove: 'убрать из очереди TikTok',
+};
+const API_QUIET = new Set(['progress', 'system', 'update_info', 'font_data', 'logo_data']);   // эти сбои обрабатывает вызывающий код
+function ruErr(e) {
+  const m = String((e && e.message) || e || '').trim();
+  if (/^HTTP \d+/.test(m)) return `программа не ответила (${m})`;
+  if (/Failed to fetch|NetworkError|network/i.test(m)) return 'нет связи с программой';
+  if (/is not a function|undefined/i.test(m)) return 'в программе нет такой функции, перезапусти её';
+  return m || 'неизвестная ошибка';
+}
+let _apiRaw, _apiWrapped;
+const api = () => {
+  const raw = window.pywebview.api;
+  if (_apiRaw === raw) return _apiWrapped;
+  _apiRaw = raw;
+  return _apiWrapped = new Proxy({}, {
+    get: (_, name) => (...args) => {
+      const onFail = e => {
+        if (!API_QUIET.has(name)) showError(`Не удалось ${API_RU[name] || 'выполнить действие'}: ${ruErr(e)}`, { key: 'api:' + name });
+        const err = e instanceof Error ? e : new Error(String(e)); err.shown = true; throw err;
+      };
+      let p; try { p = Promise.resolve(raw[name](...args)); } catch (e) { p = Promise.reject(e); }
+      return p.catch(onFail);
+    },
+  });
+};
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 const fmtT = s => { s = Math.max(0, Math.round(s || 0)); const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), x = s % 60; return (h ? h + ':' + String(m).padStart(2, '0') : m) + ':' + String(x).padStart(2, '0'); };
 const fmtSize = b => b > 1e9 ? (b / 1e9).toFixed(1) + ' ГБ' : Math.round(b / 1e6) + ' МБ';
@@ -28,16 +63,54 @@ const stars = n => n ? '★'.repeat(n) + '☆'.repeat(5 - n) : '';
 const catLabel = id => (S.categories.find(c => c.id === id) || {}).label || '';
 const plural = (n, a, b, c) => { const m10 = n % 10, m100 = n % 100; return m10 === 1 && m100 !== 11 ? a : (m10 >= 2 && m10 <= 4 && (m100 < 10 || m100 >= 20) ? b : c); };
 const epName = j => j.show + (j.episode ? ' — ' + j.episode : '');
+/* иконки в стиле навигации: 24x24, обводка currentColor */
+const IC = {
+  chat: '<path d="M4 5h16v11H9l-5 4z"/>', clock: '<circle cx="12" cy="13" r="8"/><path d="M12 9v4l2.5 2M9 2h6"/>', folder: '<path d="M3 6h6l2 2h10v11H3z"/>',
+  folderopen: '<path d="M3 19V5h6l2 2h8v3M3 19l3-9h16l-3 9z"/>', trash: '<path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v6M14 11v6"/>', film: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16M3 9h4M3 15h4M17 9h4M17 15h4"/>',
+  monitor: '<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/>', eye: '<path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>',
+  eyeoff: '<path d="M3 3l18 18M10.6 5.1A9.7 9.7 0 0 1 12 5c6 0 10 7 10 7a17 17 0 0 1-3.2 3.9M6.2 6.2A17 17 0 0 0 2 12s4 7 10 7a9.6 9.6 0 0 0 4-.9"/>',
+  plus: '<path d="M12 5v14M5 12h14"/>', x: '<path d="M6 6l12 12M18 6L6 18"/>', play: '<path d="M7 4l13 8-13 8z"/>', pause: '<path d="M8 5v14M16 5v14"/>',
+  music: '<path d="M9 18V5l11-2v13"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="17.5" cy="16" r="2.5"/>', upload: '<path d="M12 16V4M6 10l6-6 6 6M4 20h16"/>',
+  refresh: '<path d="M20 12a8 8 0 1 1-2.5-5.8M20 4v5h-5"/>', spark: '<path d="M12 3l2.2 6.3L21 12l-6.8 2.7L12 21l-2.2-6.3L3 12l6.8-2.7z"/>',
+  alert: '<circle cx="12" cy="12" r="9"/><path d="M12 7v6M12 16.5v.5"/>', inbox: '<path d="M3 13l3-8h12l3 8v6H3zM3 13h5l1 3h6l1-3h5"/>', clip: '<rect x="6" y="3" width="12" height="18" rx="2"/><path d="M10 9l4 3-4 3z"/>',
+  link: '<path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/>',
+};
+const ico = n => `<svg class="ico" viewBox="0 0 24 24" aria-hidden="true">${IC[n] || ''}</svg>`;
+const emptyHTML = (icon, title, text, cls = '') => `<div class="card empty ${cls}"><div class="ei"><svg viewBox="0 0 24 24" aria-hidden="true">${IC[icon] || IC.inbox}</svg></div><b>${esc(title)}</b><div>${esc(text)}</div></div>`;
 
-function toast(msg) {
+function toast(msg) {   // короткое информационное сообщение
   const t = $('#toast'); t.textContent = msg; t.classList.add('on');
   clearTimeout(toast._t); toast._t = setTimeout(() => t.classList.remove('on'), 2600);
 }
+/* Баннер ошибки: висит, пока его не закроют (или пока причина не пропадёт). key склеивает повторы. */
+function showError(msg, o = {}) {
+  const box = $('#errbar'), key = o.key || msg;
+  let it = [...box.children].find(x => x.dataset.ek === key);
+  if (it) { it._n = (it._n || 1) + 1; }
+  else {
+    it = document.createElement('div'); it.className = 'eitem'; it.dataset.ek = key; it.setAttribute('role', 'alert'); it._n = 1;
+    box.prepend(it);
+    while (box.children.length > 3) box.lastElementChild.remove();
+  }
+  it._fn = o.action && o.action.fn;
+  it.innerHTML = `<span class="ei2">${ico('alert')}</span><div class="et">${o.title ? `<b>${esc(o.title)}</b>` : ''}<span>${esc(msg)}</span>${it._n > 1 ? `<span class="cnt">×${it._n}</span>` : ''}</div>` +
+    (o.action ? `<button class="btn sm" data-eact>${esc(o.action.label)}</button>` : '') + `<button class="btn sm ghost" data-eclose title="Закрыть" aria-label="Закрыть">${ico('x')}</button>`;
+}
+function hideError(key) { const it = [...$('#errbar').children].find(x => x.dataset.ek === key); if (it) it.remove(); }
+const fail = msg => showError(msg);
+$('#errbar').addEventListener('click', e => {
+  const it = e.target.closest('.eitem'); if (!it) return;
+  if (e.target.closest('[data-eact]')) { const f = it._fn; it.remove(); if (f) f(); } else if (e.target.closest('[data-eclose]')) it.remove();
+});
+window.addEventListener('error', e => showError('Ошибка в интерфейсе: ' + (e.message || 'неизвестная'), { key: 'js:' + e.message }));
+window.addEventListener('unhandledrejection', e => { if (e.reason && e.reason.shown) return; showError('Что-то пошло не так: ' + ruErr(e.reason), { key: 'rej:' + ruErr(e.reason) }); });
 function modal(html) {
   return new Promise(resolve => {
     $('#modalBody').innerHTML = html; $('#modal').classList.add('on');
     const inp = $('#modalBody textarea') || $('#modalBody input'); if (inp) setTimeout(() => inp.focus(), 30);
-    const done = v => { const ai = $('#tcAi'); if (ai) editTimecodes._ai = ai.checked; $('#modal').classList.remove('on'); resolve(v); };
+    const prev = document.activeElement;
+    const done = v => { const ai = $('#tcAi'); if (ai) editTimecodes._ai = ai.checked; $('#modal').classList.remove('on'); modal._cancel = null; if (prev && prev.focus && document.contains(prev)) prev.focus(); resolve(v); };
+    modal._cancel = () => done(null);
     $('#modalBody').onclick = e => {
       const b = e.target.closest('[data-m]'); if (!b) return;
       done(b.dataset.m === 'ok' ? (inp ? inp.value : true) : null);
@@ -48,6 +121,8 @@ function modal(html) {
     };
   });
 }
+$('#modal').addEventListener('mousedown', e => { if (e.target.id === 'modal' && modal._cancel) modal._cancel(); });   // клик по фону
+document.addEventListener('keydown', e => { if (e.key === 'Escape' && $('#modal').classList.contains('on') && modal._cancel) modal._cancel(); });
 const confirmBox = (title, text, ok = 'Да') => modal(`<b style="font-size:16px">${esc(title)}</b><div class="mute">${esc(text)}</div>
   <div style="display:flex;gap:10px;justify-content:flex-end"><button class="btn" data-m="no">Отмена</button><button class="btn p" data-m="ok">${esc(ok)}</button></div>`);
 
@@ -203,7 +278,7 @@ async function checkUpdate() {
   try {
     S.upd = await api().update_info(); renderSys();
     if (S.upd.just_updated && S.upd.just_updated.length) toast(`Программа обновилась · ${S.upd.just_updated.length} ${plural(S.upd.just_updated.length, 'файл', 'файла', 'файлов')}`);
-  } catch (e) { }
+  } catch (e) { console.warn('update_info', e); }
 }
 function renderBadges() {
   const jobs = S.prog.jobs, q = jobs.filter(j => j.status === 'queued').length;
@@ -303,7 +378,7 @@ async function editTimecodes(id) {
     text = v; plusAi = editTimecodes._ai;
     const r = await api().job_set_timecodes(id, text, plusAi);
     if (r && r.errors) { errors = r.errors; continue; }
-    if (r && r.error) { toast(r.error); return; }
+    if (r && r.error) { fail(r.error); return; }
     toast(r.count ? `${r.count} ${plural(r.count, 'момент', 'момента', 'моментов')} вручную${plusAi ? ' + нейросеть' : ''}` : 'Моменты выберет нейросеть');
     return;
   }
@@ -445,8 +520,9 @@ function scrollLog() { const l = $('#log'); if (l) l.scrollTop = l.scrollHeight;
 /* ------------------------------------------------------------------ CLIPS */
 async function loadClips() {
   if (S.screen === 'clips' && !S.clips.length) $('#s-clips').innerHTML = `<div class="head"><div><h1>Готовые клипы</h1><div class="sub">Загружаю…</div></div></div>`;
-  const r = await api().clips();
-  S.clips = r.items; S.clipsDir = r.out_dir;
+  let r;
+  try { r = await api().clips(); } catch (e) { S.clipsFailed = true; if (S.screen === 'clips') renderClips(); return; }
+  S.clipsFailed = false; S.clips = r.items; S.clipsDir = r.out_dir;
   const files = new Set(S.clips.map(c => c.file)); S.clipSel.forEach(f => files.has(f) || S.clipSel.delete(f));
   renderBadges(); if (S.screen === 'clips') renderClips();
 }
@@ -576,7 +652,7 @@ function renderTT(force) {
 async function ttAction(a) {
   if (a === 'ttkeys') {
     const k = $('#ttKey').value.trim(), s = $('#ttSecret').value.trim();
-    const r = await api().tt_save_keys(k, s); if (r.error) return toast(r.error);
+    const r = await api().tt_save_keys(k, s); if (r.error) return fail(r.error);
     S.tt = r; S.ttKeys = false; renderTT(true); toast('Ключи сохранены, теперь войди'); return true;
   }
   if (a === 'ttkeysedit') { S.ttKeys = true; renderTT(true); return true; }
@@ -584,7 +660,7 @@ async function ttAction(a) {
   if (a === 'ttrefresh') { await loadTT(true); return true; }
   if (a === 'ttlogin') {
     toast('Открываю браузер: войди в TikTok и разреши доступ');
-    const r = await api().tt_login(); if (r.error) toast(r.error); else toast('TikTok подключён');
+    const r = await api().tt_login(); if (r.error) fail(r.error); else toast('TikTok подключён');
     S.tt = r.error ? await api().tt_account(true) : r; renderTT(true); poll(); return true;
   }
   if (a === 'ttfolder' || a === 'ttfiles') {
@@ -595,7 +671,7 @@ async function ttAction(a) {
   if (a === 'goclips') { go('clips'); return true; }
   if (a === 'ttgdrive') {
     const url = $('#ttGd').value.trim(); if (!url) return toast('Вставь ссылку');
-    const r = await api().tt_add_gdrive(url); toast(r.error || 'Читаю Google Диск…'); return true;
+    const r = await api().tt_add_gdrive(url); if (r.error) fail(r.error); else toast('Читаю Google Диск…'); return true;
   }
   if (a === 'ttstart') { await api().tt_start(); await poll(); return true; }
   if (a === 'ttstop') { await api().tt_stop(); toast('Остановлю после текущего видео'); return true; }
@@ -655,7 +731,7 @@ document.addEventListener('click', async e => {
   if (a === 'picklogo') { const r = await api().pick_logo(); if (r) { S.logos = r.logos; setStyle('logo', 'file', r.name); renderFontList(); toast('Логотип добавлен'); } return; }
   if (a === 'pickfont') {
     const r = await api().pick_font(); if (!r) return;
-    if (r.error) return toast(r.error);
+    if (r.error) return fail(r.error);
     S.fonts = r.fonts; if (S.layer === 'logo') S.layer = 'subs';
     setStyle(S.layer, 'font', r.name); renderFontList(); toast(`Шрифт «${r.name}» добавлен`); return;
   }
@@ -665,7 +741,7 @@ document.addEventListener('click', async e => {
       <div style="display:flex;gap:10px;justify-content:flex-end"><button class="btn" data-m="no">Отмена</button><button class="btn p" data-m="ok">Сохранить</button></div>`);
     if (!name || !name.trim()) return;
     const r = await api().save_preset(name.trim(), S.settings.style);
-    if (r.error) return toast(r.error);
+    if (r.error) return fail(r.error);
     S.presets = r.presets; S.settings.preset = name.trim(); save(); renderPresets(); toast('Пресет сохранён'); return;
   }
   if (a === 'selall') { const list = S.clips.filter(c => S.clipFilter === 'all' || clipGroup(c) === S.clipFilter); const all = list.every(c => S.clipSel.has(c.file)); list.forEach(c => all ? S.clipSel.delete(c.file) : S.clipSel.add(c.file)); return renderClips(); }
@@ -675,10 +751,10 @@ document.addEventListener('click', async e => {
     if (!S.channel) toast('Сначала войди в YouTube — кнопка справа');
     await api().upload_enqueue([...S.clipSel], !!S.channel); S.clipSel.clear(); await poll(); go('up'); return;
   }
-  if (a === 'ytlogin') { toast('Открываю Chrome — войди в YouTube Studio'); const r = await api().yt_login(); if (r.channel) { S.channel = r.channel; renderUp(true); toast('Вход выполнен'); } else toast(r.error || 'Не вышло'); return; }
+  if (a === 'ytlogin') { toast('Открываю Chrome — войди в YouTube Studio'); const r = await api().yt_login(); if (r.channel) { S.channel = r.channel; renderUp(true); toast('Вход выполнен'); } else fail(r.error || 'Не получилось войти в YouTube'); return; }
   if (a === 'update') {
     if (!(await confirmBox('Обновить программу?', 'Окно закроется, скачается новая версия и программа откроется снова.', 'Обновить'))) return;
-    const r = await api().update_now(); if (r && r.error) toast(r.error); return;
+    const r = await api().update_now(); if (r && r.error) fail(r.error); return;
   }
   if (a === 'upstart') { await api().upload_start(); return poll(); }
   if (a === 'clearup') { await api().upload_clear_done(); return poll(); }
@@ -688,7 +764,7 @@ document.addEventListener('click', async e => {
   if ((el = t.closest('[data-nosubs]'))) { await api().job_clear_subs(el.dataset.nosubs); lastJobsSig = ''; return poll(); }
   if ((el = t.closest('[data-subs]'))) {
     const r = await api().job_pick_subs(el.dataset.subs);
-    if (r && r.error) toast(r.error); else if (r) toast(`Субтитры: ${r.file} · ${r.words} слов`);
+    if (r && r.error) fail(r.error); else if (r) toast(`Субтитры: ${r.file} · ${r.words} слов`);
     lastJobsSig = ''; return poll();
   }
   if ((el = t.closest('[data-tc]'))) { await editTimecodes(el.dataset.tc); lastJobsSig = ''; return poll(); }
@@ -735,7 +811,8 @@ async function openSystemFonts() {
     <div class="scroll" id="sfList" style="max-height:52vh;display:flex;flex-direction:column;gap:6px"><div class="mute">Ищу шрифты…</div></div>
     <div class="hint">Выбранный шрифт скопируется в программу и будет вшиваться в ролики.</div>`;
   $('#modal').classList.add('on');
-  const close = () => { $('#modal').classList.remove('on'); body.style.width = ''; body.onclick = null; };
+  const close = () => { $('#modal').classList.remove('on'); body.style.width = ''; body.onclick = null; modal._cancel = null; };
+  modal._cancel = close;
   let fonts = [];
   const draw = () => {
     const q = $('#sfSearch').value.trim().toLowerCase();
@@ -749,7 +826,7 @@ async function openSystemFonts() {
     const el = e.target.closest('[data-sf]'); if (!el) return;
     el.style.opacity = .5;
     const r = await api().add_system_font(el.dataset.sf);
-    if (r.error) { el.style.opacity = 1; return toast(r.error); }
+    if (r.error) { el.style.opacity = 1; return fail(r.error); }
     close();
     S.fonts = r.fonts; if (S.layer === 'logo') S.layer = 'subs';
     S.loadedFonts.delete(r.name);
@@ -831,12 +908,33 @@ async function poll() {
     if (tstat !== lastTTStat && lastTTStat && S.screen === 'clips' && S.clips.length) loadClips();
     lastTTSig = tsig; lastTTStat = tstat;
     renderBadges();
-  } catch (e) { console.warn(e); }
+    reportJobErrors(p);
+    pollFails = 0; hideError('conn');
+  } catch (e) {
+    console.warn(e);
+    if (++pollFails >= 3) showError('Потеряна связь с программой. Пробую переподключиться…', { key: 'conn', title: 'Нет связи' });
+  }
 }
-async function pollSys() { try { S.system = await api().system(); renderSys(); } catch (e) { } }
+let pollFails = 0, errSeeded = false; const errSeen = new Set();
+/* новые ошибки серий / заливок попадают в баннер один раз; то, что было до запуска, молча запоминаем */
+function reportJobErrors(p) {
+  const found = [
+    ...p.jobs.filter(j => j.status === 'error').map(j => ['j' + j.id, `Серия «${epName(j)}» не обработана: ${j.error || 'неизвестная ошибка'}`]),
+    ...(p.uploads.items || []).filter(i => i.status === 'error').map(i => ['u' + i.id, `Не удалось залить на YouTube «${i.title}»: ${i.detail || 'неизвестная ошибка'}`]),
+    ...((p.tiktok || {}).items || []).filter(i => i.status === 'error').map(i => ['t' + i.id, `Не удалось залить в TikTok «${i.file}»: ${i.detail || 'неизвестная ошибка'}`]),
+  ];
+  for (const [k, m] of found) if (!errSeen.has(k)) { errSeen.add(k); if (errSeeded) showError(m, { key: k }); }
+  errSeeded = true;
+}
+async function pollSys() { try { S.system = await api().system(); renderSys(); } catch (e) { console.warn('system', e); } }
 
 async function boot() {
-  const d = await api().init();
+  let d;
+  try { d = await api().init(); } catch (e) {
+    showError(ruErr(e), { key: 'boot', title: 'Программа не запустилась', action: { label: 'Повторить', fn: boot } });
+    return;
+  }
+  hideError('boot');
   Object.assign(S, { settings: d.settings, presets: d.presets, builtin: d.builtin_presets, fonts: d.fonts, logos: d.logos, music: d.music, categories: d.categories, channel: d.channel });
   logoUri(S.settings.style.logo.file).then(u => { if (u) $('#sideLogo').src = u; });
   await Promise.all([poll(), pollSys()]);
