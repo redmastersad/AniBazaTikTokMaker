@@ -1099,7 +1099,7 @@ async function initAppMusic() {
     b.addEventListener('click', e => {
       e.stopPropagation();
       S.settings.app_music = !S.settings.app_music;
-      if (S.settings.app_music) playAppMusic(); else appAudio.pause();
+      if (S.settings.app_music && !S.pl) playAppMusic(); else appAudio.pause();
       musicBtn(); save();
     });
   }
@@ -1412,7 +1412,7 @@ function rerenderWatch(p) {
     if (!b) {
       b = document.createElement('div'); b.id = 'rrBanner'; b.className = 'rrbanner';
       b.innerHTML = '<span role="status"></span> <button type="button" class="btn sm" data-rrcancel>Отменить</button>';
-      b.querySelector('[data-rrcancel]').onclick = async () => { try { await api().rerender_cancel(); } catch (er) { return; } toast('Отменяю перемонтаж'); poll(); };
+      b.querySelector('[data-rrcancel]').onclick = async () => { let ok; try { ok = await api().rerender_cancel(); } catch (er) { return; } if (ok) toast('Отменяю перемонтаж'); poll(); };
       document.body.appendChild(b);
     }
     b.firstChild.textContent = `Перемонтаж «${r.title}»: ${Math.round((r.progress || 0) * 100)}%` + (r.notice ? ' · ' + r.notice : '');

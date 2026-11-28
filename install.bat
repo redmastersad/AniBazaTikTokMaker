@@ -25,6 +25,7 @@ if errorlevel 1 (
 echo 3b. Installing the window component (optional, the app also works in Edge without it)...
 pip install "pywebview>=5.3"
 
+set "PULL_CMD="
 echo 4. Setting up Ollama...
 echo Make sure you have Ollama downloaded and installed from ollama.com!
 
