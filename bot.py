@@ -3,6 +3,7 @@ import sys
 import telebot
 from telebot.types import Message
 import json
+from analyzer import DEFAULT_MODEL
 from main import process_video
 
 
@@ -18,11 +19,12 @@ def studio_settings():
         music = os.path.join(os.path.dirname(os.path.abspath(__file__)), "Assets", "Music", music)
     return {
         "style": s.get("style"),
-        "ai_model": s.get("ollama_model", "llama3.1"),
+        "ai_model": s.get("ollama_model", DEFAULT_MODEL),
         "remove_silence": s.get("remove_silence", True),
         "music_path": music if music and os.path.exists(music) else None,
         "options": {k: s[k] for k in ("whisper_model", "categories", "clip_min", "clip_max", "max_clips",
-                                      "silence_gap", "music_volume", "mirror", "filters") if k in s},
+                                      "silence_gap", "music_volume", "mirror", "filters", "num_ctx", "smart_crop",
+                                      "duck_music", "codec", "quality", "cut_hardsubs", "hardsub_band") if k in s},
     }
 
 # Replace 'YOUR_BOT_TOKEN' with the token from BotFather

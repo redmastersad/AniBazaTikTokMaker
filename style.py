@@ -34,7 +34,7 @@ DEFAULT_STYLE = {
         "outline": 4,
         "outline_color": "#000000",
         "shadow": True,
-        "anim": "pop",            # pop | karaoke | none
+        "anim": "pop",            # pop | karaoke | bounce | slide | box | none
         "words": 3,
         "x": 50, "y": 66, "width": 80,
     },
@@ -49,6 +49,19 @@ DEFAULT_STYLE = {
         "outline_color": "#000000",
         "shadow": True,
         "x": 50, "y": 15, "width": 86,
+    },
+    "hook": {                     # big text for the first seconds, separate from the title
+        "visible": False,
+        "font": "Unbounded ExtraBold",
+        "size": 96,
+        "spacing": 0,
+        "case": "upper",
+        "color": "#FFE14A",
+        "outline": 5,
+        "outline_color": "#000000",
+        "shadow": True,
+        "duration": 2.5,          # seconds on screen
+        "x": 50, "y": 32, "width": 86,
     },
     "logo": {
         "visible": True,

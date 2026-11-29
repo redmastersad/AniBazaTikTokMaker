@@ -6,21 +6,32 @@ How it works (each step fixes a reason the old version picked bad moments):
    endless repeats) is dropped, and lines that look like song lyrics (opening/ending: low
    confidence, long sung vowels) are marked as music, so they are never chosen.
 2. The words are split into numbered LINES (sentence ends and pauses). The model never writes
-   timestamps any more: it answers with line numbers, so every clip starts and ends on a whole
-   phrase. The old prompt sent the whole episode in one request, which did not fit the 8192-token
-   window of the model, so Ollama silently cut the start of the prompt (the rules) away.
-3. The episode is read in overlapping ~3-minute blocks, each fits the model easily. For every block
-   the model returns the best moment(s) with a 1-10 score and the key line (the punchline).
+   timestamps and never re-quotes the text: it answers with line numbers, so every clip starts and
+   ends on a whole phrase and the (slow) answer stays short.
+3. The episode is read in overlapping blocks sized to the model's context (num_ctx): a block fills
+   about 65% of the window, so 8k reads ~6 minutes at once and 32k usually the whole episode in one
+   call. For every block the model returns the best moments (about one per two minutes) with a 1-10
+   score, the key line (the punchline), a short title and a very short reason. Loud lines, long
+   pauses and songs are marked in the text the model reads.
 4. Every candidate is fitted to the wanted length around its key line (build-up before it, a
    short reaction after it) and gets bonus points for loud/emotional sound (shouting, music
    peaks from the dub track) and for lively dialogue.
-5. The best candidates go to the model once more, side by side, to rank them against each other
+5. The same moment found in two overlapping blocks is kept once (the higher score wins). The best
+   candidates go to the model once more, side by side, to rank them against each other
    (block scores are not comparable between blocks).
-6. Final cut points snap to a pause, and to a scene cut right next to it when there is one,
+6. The final clips never overlap and are spread over the episode: one per scene first, a second
+   one from the same scene only when it is strong.
+7. Final cut points snap to a pause, and to a scene cut right next to it when there is one,
    so a clip never starts or ends in the middle of a word or a shot.
 
-A JSON report of all candidates is written next to the app (_tmp/analysis_*.json) so a bad pick
-can be explained afterwards.
+The model is a local Ollama one (default: Qwen 27B, `qwen-uncensored`; if the chosen model is not
+installed, the best installed one is used and the log says so). It stays loaded while one
+episode is analysed and is unloaded right after, so Whisper and FFmpeg get the video memory back.
+Failures (Ollama is off, no such model, out of memory, broken answers) raise AnalysisError with a
+Russian text for the user; an empty result means the AI honestly found nothing.
+
+A JSON report of all candidates and model calls is written next to the app (_tmp/analysis_*.json)
+so a bad pick can be explained afterwards.
 """
 from __future__ import annotations
 
@@ -28,6 +39,7 @@ import json
 import os
 import re
 import subprocess
+import threading
 import time
 from typing import Callable, List, Optional
 
@@ -38,16 +50,36 @@ try:
 except Exception:  # pragma: no cover
     pass
 
-OLLAMA_URL = "http://localhost:11434/api/generate"
+OLLAMA_BASE = "http://localhost:11434"
+OLLAMA_URL = OLLAMA_BASE + "/api/generate"
+OLLAMA_TAGS_URL = OLLAMA_BASE + "/api/tags"
+
+DEFAULT_MODEL = "qwen-uncensored"   # the team's local Qwen 27B (Q4_K_M, 17 GB)
+LEGACY_MODEL = "llama3.1"           # the default of older versions, still in old settings.json files
+PUBLIC_MODEL = "qwen3.5:27b"        # the same size of Qwen from the Ollama library, for everyone else in the team
+# what to use when the chosen model is not installed: best first (then any other qwen, llama3.1, anything)
+MODEL_PREFERENCE = (DEFAULT_MODEL, PUBLIC_MODEL, "qwen2.5:14b")
+DEFAULT_NUM_CTX = 32768
+NUM_CTX_CHOICES = (8192, 16384, 32768)
+KEEP_ALIVE = "30m"                  # keep the model in memory between the calls of one analysis
+READ_TIMEOUT = 1800.0               # seconds for one answer: cold load (~1 min) + ~4 tokens/s on a half-CPU model
+
+CHARS_PER_TOKEN = 2.5               # conservative for Russian text
+TRANSCRIPT_SHARE = 0.65             # part of the context one request fills: instructions + a block of transcript +
+                                    # room for the answer (the rest is a safety margin: tokens are only estimated)
+MAX_BLOCK_SEC = 3600.0              # sanity limit only; the context decides the block size
+BLOCK_OVERLAP_MIN, BLOCK_OVERLAP_MAX = 60.0, 120.0
+MAX_MOMENTS_PER_BLOCK = 12
+TOKENS_PER_MOMENT = 130             # answer tokens one moment needs (numbers, category, reason, score, title)
 
 # What the AI director may look for (ids are stored in settings, labels are shown in the app)
 CATEGORIES = {
-    "hype": ("Хайп и пафос", "Pure hype moments: characters trash-talking, revealing true power, epic threats, determination speeches, screaming with emotion."),
-    "funny": ("Угар", "Extremely funny, absurd or highly awkward interactions."),
-    "villain": ("Монологи злодеев", "Villain monologues and philosophy: cold, calculating or insane speeches about reality, pain or power."),
-    "twist": ("Твисты", "Shocking betrayals, crazy plot twists or dramatic reveals."),
-    "drama": ("Драма", "Heartbreaking, sad or emotional scenes: loss, confessions, tears."),
-    "romance": ("Романтика", "Romantic, cute or flirty moments between characters."),
+    "hype": ("Хайп и пафос", "хайп и пафос: герой показывает силу, дерзит противнику, бросает вызов, угрожает, произносит речь о решимости, кричит на эмоциях"),
+    "funny": ("Угар", "угар: по-настоящему смешные, абсурдные или очень неловкие сцены и перепалки"),
+    "villain": ("Монологи злодеев", "монологи злодеев: холодные, расчётливые или безумные речи о власти, боли и устройстве мира"),
+    "twist": ("Твисты", "твисты: предательство, шокирующее раскрытие тайны, резкий поворот сюжета"),
+    "drama": ("Драма", "драма: душераздирающие и грустные сцены, потеря, признание, слёзы"),
+    "romance": ("Романтика", "романтика: милые, романтичные или флиртующие сцены между героями"),
 }
 DEFAULT_CATEGORIES = ["hype", "funny", "villain", "twist"]
 
@@ -194,48 +226,284 @@ def _speech_ref(curve: Optional[List[float]], lines: List[dict], hop: float = 0.
     return vals[int(len(vals) * 0.75)]  # loud-ish normal speech
 
 
-# ---------------------------------------------------------------- LLM
+# ---------------------------------------------------------------- LLM (Ollama)
 
-def _ask(model: str, prompt: str, schema: dict, num_predict: int = 700) -> dict:
-    """One Ollama call that returns parsed JSON ({} on failure). Uses a JSON schema when supported."""
-    body = {"model": model, "prompt": prompt, "stream": False, "format": schema,
-            "options": {"num_ctx": 8192, "temperature": 0.2, "num_predict": num_predict}}
-    for attempt in range(2):
+class AnalysisError(RuntimeError):
+    """The AI could not do its job (Ollama is off, no model, no memory...). The text is Russian, for the user."""
+
+
+class BadAnswer(AnalysisError):
+    """The model answered, but not with usable JSON (even after a retry)."""
+
+
+_MSG_NOT_RUNNING = ("Ollama не запущена: не могу подключиться к localhost:11434. "
+                    "Открой программу Ollama (значок в трее) и запусти нарезку ещё раз.")
+
+
+def normalize_num_ctx(value) -> int:
+    try:
+        value = int(value)
+    except (TypeError, ValueError):
+        return DEFAULT_NUM_CTX
+    return value if value in NUM_CTX_CHOICES else DEFAULT_NUM_CTX
+
+
+def num_threads() -> int:
+    """Physical-ish cores (os.cpu_count() counts hyper-threads), at most 8."""
+    return max(2, min(8, (os.cpu_count() or 8) // 2))
+
+
+def _est_tokens(text: str) -> int:
+    """Conservative size of Russian text in tokens (~1 token per 2.5 characters)."""
+    return int(len(text) / CHARS_PER_TOKEN) + 1
+
+
+def _has_model(name: str, installed: List[str]) -> bool:
+    base = name.removesuffix(":latest")
+    return any(m.removesuffix(":latest") == base for m in installed)
+
+
+def installed_models() -> List[str]:
+    """Names of the models Ollama has (one cheap GET). Raises AnalysisError if Ollama is not running."""
+    try:
+        r = httpx.get(OLLAMA_TAGS_URL, timeout=httpx.Timeout(10.0, connect=3.0))
+        r.raise_for_status()
+        return [str(m.get("name", "")) for m in r.json().get("models", [])]
+    except (httpx.ConnectError, httpx.ConnectTimeout):
+        raise AnalysisError(_MSG_NOT_RUNNING) from None
+    except Exception as e:
+        raise AnalysisError(f"Ollama не отвечает на запрос списка моделей ({e}). Перезапусти Ollama.") from None
+
+
+def migrate_default_model(current: str, installed: List[str]) -> str:
+    """Old settings say llama3.1 (the previous default): move them to the best installed Qwen (same preference
+    order as resolve_model: qwen-uncensored, qwen3.5:27b, qwen2.5:14b, any other Qwen); no Qwen: keep `current`."""
+    if (current or "").removesuffix(":latest") == LEGACY_MODEL:
+        best = best_installed_model(installed)
+        if best and "qwen" in best.lower():
+            return best
+    return current
+
+
+def best_installed_model(installed: List[str]) -> Optional[str]:
+    """The best model Ollama has for picking moments: qwen-uncensored, the public Qwen 27B, qwen2.5:14b,
+    any other Qwen, llama3.1, then whatever is there (None if there is nothing)."""
+    names = [m.removesuffix(":latest") for m in installed if m and "embed" not in m.lower()]
+    for want in MODEL_PREFERENCE:
+        if want in names:
+            return want
+    qwen = sorted(m for m in names if "qwen" in m.lower())
+    if qwen:
+        return next((m for m in qwen if "27b" in m.lower()), qwen[0])
+    if LEGACY_MODEL in names:
+        return LEGACY_MODEL
+    return names[0] if names else None
+
+
+def effective_model(name: str, installed: List[str]) -> Optional[str]:
+    """What resolve_model would pick, without printing or raising: None when Ollama has no model at all."""
+    name = (name or DEFAULT_MODEL).strip()
+    if _has_model(name, installed):
+        return name
+    return best_installed_model(installed)
+
+
+def resolve_model(name: str, installed: List[str]) -> str:
+    """The model to really use: `name` if it is installed, otherwise the best installed one (the log says
+    which). An error only when Ollama has no model at all."""
+    name = (name or DEFAULT_MODEL).strip()
+    if _has_model(name, installed):
+        return name
+    best = best_installed_model(installed)
+    if best is None:
+        raise AnalysisError(
+            f"В Ollama нет ни одной нейросети (выбрана «{name}»). Скачай модель в командной строке: "
+            f"ollama pull {PUBLIC_MODEL} (17 ГБ, нужна видеокарта 12 ГБ и 32 ГБ памяти) "
+            f"или лёгкую: ollama pull {LEGACY_MODEL}. Потом запусти нарезку ещё раз.")
+    print(f"Модель {name} не найдена в Ollama, использую {best}.")
+    return best
+
+
+def _ollama_error(status: int, text: str, model: str, num_ctx: int) -> AnalysisError:
+    low = text.lower()
+    if status == 404 or "not found" in low:
+        return AnalysisError(
+            f"Нейросеть «{model}» не установлена в Ollama. Установи её (ollama pull {model}) "
+            f"или выбери другую модель в «Новой нарезке». Ответ Ollama: {text[:200]}")
+    if any(k in low for k in ("memory", "cuda", "alloc", "vram", "runner process", "killed")):
+        return AnalysisError(
+            f"Ollama не хватило памяти для «{model}» (контекст {num_ctx}). Закрой игры и тяжёлые программы "
+            f"или уменьши «Память нейросети (контекст)» в Настройках. Ответ Ollama: {text[:300]}")
+    return AnalysisError(f"Ollama вернула ошибку для «{model}» (код {status}): {text[:300] or 'без текста'}")
+
+
+def _error_text(r: httpx.Response) -> str:
+    try:
+        return str(r.json().get("error") or "").strip() or r.text.strip()
+    except Exception:
+        return r.text.strip()
+
+
+class _Cancelled(Exception):
+    """Used only when video_editor (and its Cancelled) cannot be imported, e.g. in tests."""
+
+
+def _cancelled() -> Exception:
+    try:
+        from video_editor import Cancelled
+        return Cancelled()
+    except ImportError:
+        return _Cancelled()
+
+
+def _post(body: dict, cancel=None) -> httpx.Response:
+    """One request to Ollama. With `cancel` (a threading.Event) the request runs in a helper thread, so the
+    «Отменить» button works at once: the connection is closed (Ollama stops generating when the client
+    goes away) and Cancelled is raised without waiting for the answer."""
+    # connect fast (is Ollama there at all?), read slow: a cold load is ~1 min and the answer comes at ~4 tokens/s
+    client = httpx.Client(timeout=httpx.Timeout(READ_TIMEOUT, connect=5.0))
+    box = {}
+
+    def work():
         try:
-            r = httpx.post(OLLAMA_URL, json=body, timeout=300.0)
-            if r.status_code >= 400 and body["format"] != "json":
-                body["format"] = "json"  # old Ollama without structured outputs
-                r = httpx.post(OLLAMA_URL, json=body, timeout=300.0)
-            r.raise_for_status()
-            text = r.json().get("response", "").strip()
-            text = re.sub(r"^```(?:json)?|```$", "", text).strip()
-            if text:
-                return json.loads(text)
-        except Exception as e:
-            print(f"Ollama call failed ({attempt + 1}/2): {e}")
-            time.sleep(1)
-    return {}
+            box["r"] = client.post(OLLAMA_URL, json=body)
+        except BaseException as e:
+            box["e"] = e
+
+    def close():
+        try:
+            client.close()
+        except Exception:
+            pass
+
+    if cancel is None:
+        work()
+    else:
+        th = threading.Thread(target=work, daemon=True)
+        th.start()
+        while th.is_alive():
+            th.join(0.2)
+            if th.is_alive() and cancel.is_set():
+                threading.Thread(target=close, daemon=True).start()  # never wait for a stuck socket
+                raise _cancelled()
+    close()
+    if "r" in box:
+        return box["r"]
+    try:
+        raise box["e"]
+    except (httpx.ConnectError, httpx.ConnectTimeout):
+        raise AnalysisError(_MSG_NOT_RUNNING) from None
+    except httpx.TimeoutException:
+        raise AnalysisError(
+            f"Нейросеть «{body.get('model')}» не ответила за {READ_TIMEOUT / 60:.0f} минут. Скорее всего, ей не хватает "
+            "памяти: уменьши «Память нейросети (контекст)» в Настройках или выбери модель полегче.") from None
+    except httpx.HTTPError as e:
+        raise AnalysisError(f"Связь с Ollama оборвалась ({e}). Проверь, что Ollama работает, и запусти ещё раз.") from None
 
 
-_BLOCK_SCHEMA = {
-    "type": "object",
-    "properties": {"moments": {"type": "array", "items": {
+def _parse_json(text: str):
+    text = re.sub(r"<think>.*?</think>", "", text, flags=re.S).strip()
+    text = re.sub(r"^```(?:json)?|```$", "", text).strip()
+    if not text:
+        return None
+    try:
+        return json.loads(text)
+    except ValueError:
+        a, z = text.find("{"), text.rfind("}")
+        if 0 <= a < z:
+            try:
+                return json.loads(text[a:z + 1])
+            except ValueError:
+                pass
+    return None
+
+
+def _ask(model: str, prompt: str, schema: dict, num_predict: int = 700, num_ctx: int = DEFAULT_NUM_CTX,
+         calls: list | None = None, cancel=None) -> dict:
+    """One Ollama call that returns parsed JSON. Raises AnalysisError (Russian text) when Ollama fails and
+    BadAnswer when the answer is not JSON twice in a row."""
+    body = {
+        "model": model, "prompt": prompt, "stream": False,
+        "think": False,            # thinking tokens are slow and are not part of the JSON answer
+        "format": schema,
+        "keep_alive": KEEP_ALIVE,  # stay loaded between the parts of one episode
+        "options": {"num_ctx": int(num_ctx), "num_thread": num_threads(), "temperature": 0.2,
+                    "num_predict": int(num_predict)},  # num_gpu is not set: Ollama offloads layers itself
+    }
+    problem = ""
+    for attempt in range(2):
+        t0 = time.time()
+        r = _post(body, cancel)
+        for _ in range(2):  # older Ollama / other models: no `think`, no JSON-schema `format`
+            if r.status_code != 400:
+                break
+            err = _error_text(r).lower()
+            if "think" in err and "think" in body:
+                del body["think"]
+            elif body["format"] != "json" and not any(k in err for k in ("memory", "not found", "cuda")):
+                body["format"] = "json"
+            else:
+                break
+            r = _post(body, cancel)
+        if r.status_code >= 400:
+            raise _ollama_error(r.status_code, _error_text(r), model, int(num_ctx))
+        try:
+            data = r.json()
+        except ValueError:
+            data = {}
+        data = data if isinstance(data, dict) else {}
+        if data.get("error"):
+            raise _ollama_error(r.status_code, str(data["error"]), model, int(num_ctx))
+        if calls is not None:
+            calls.append({"seconds": round(time.time() - t0, 1), "prompt_tokens": data.get("prompt_eval_count"),
+                          "answer_tokens": data.get("eval_count"), "done_reason": data.get("done_reason"),
+                          "num_predict": body["options"]["num_predict"]})
+        used = data.get("prompt_eval_count") or 0
+        if used and used + body["options"]["num_predict"] >= int(num_ctx):
+            print(f"Внимание: запрос занял {used} токенов из {num_ctx}, текст мог не поместиться в память нейросети.")
+        res = _parse_json(str(data.get("response") or ""))
+        if isinstance(res, dict):
+            return res
+        if data.get("done_reason") == "length":
+            problem = "ответ не поместился и оборвался"
+            body["options"]["num_predict"] = int(body["options"]["num_predict"] * 2)
+        else:
+            problem = "ответ не в формате JSON"
+        print(f"Нейросеть ответила неправильно ({problem}), попытка {attempt + 1} из 2.")
+    raise BadAnswer(f"Нейросеть «{model}» дважды ответила не в формате JSON ({problem}). "
+                    "Попробуй ещё раз или выбери другую модель.")
+
+
+def unload_model(model: str, timeout: float = 60.0) -> bool:
+    """Asks Ollama to free the model's memory now (Whisper and FFmpeg need the video card next)."""
+    try:
+        httpx.post(OLLAMA_URL, json={"model": model, "prompt": "", "keep_alive": 0, "stream": False},
+                   timeout=httpx.Timeout(timeout, connect=3.0))
+        return True
+    except Exception as e:
+        print(f"Не получилось выгрузить нейросеть из памяти: {e}")
+        return False
+
+
+def _block_schema(cats: List[str]) -> dict:
+    # property order = answer order: the short reason comes before the score, so the score is thought through
+    return {
         "type": "object",
-        "properties": {
-            "first_line": {"type": "integer"}, "key_line": {"type": "integer"}, "last_line": {"type": "integer"},
-            "category": {"type": "string"}, "score": {"type": "integer"},
-            "title": {"type": "string"}, "why": {"type": "string"},
-        },
-        "required": ["first_line", "key_line", "last_line", "category", "score", "title", "why"]}}},
-    "required": ["moments"],
-}
+        "properties": {"moments": {"type": "array", "items": {
+            "type": "object",
+            "properties": {
+                "key_line": {"type": "integer"}, "first_line": {"type": "integer"}, "last_line": {"type": "integer"},
+                "category": {"type": "string", "enum": list(cats)},
+                "why": {"type": "string"}, "score": {"type": "integer"}, "title": {"type": "string"},
+            },
+            "required": ["key_line", "first_line", "last_line", "category", "why", "score", "title"]}}},
+        "required": ["moments"],
+    }
+
 
 _RANK_SCHEMA = {
     "type": "object",
-    "properties": {"ranking": {"type": "array", "items": {
-        "type": "object",
-        "properties": {"id": {"type": "integer"}, "title": {"type": "string"}},
-        "required": ["id", "title"]}}},
+    "properties": {"ranking": {"type": "array", "items": {"type": "integer"}}},
     "required": ["ranking"],
 }
 
@@ -244,58 +512,194 @@ def _fmt_t(t: float) -> str:
     return f"{int(t // 60)}:{int(t % 60):02d}"
 
 
-def _block_prompt(block: List[dict], cats: List[str], min_len: float, max_len: float) -> str:
+def _render_lines(block: List[dict]) -> str:
+    """Transcript lines as the model sees them. Songs and long pauses become one marker line (a scene border)."""
+    out, in_song = [], False
+    for ln in block:
+        if ln["music"]:
+            if not in_song:
+                out.append("— песня —")
+            in_song = True
+            continue
+        if not in_song and out and ln["gap_before"] >= 4.0:
+            out.append(f"— пауза {ln['gap_before']:.0f} с —")
+        in_song = False
+        out.append(f"[{ln['i']}] {_fmt_t(ln['start'])} {ln['text']}" + (" (громко)" if ln.get("loud") else ""))
+    return "\n".join(out)
+
+
+def _block_quota(seconds: float) -> int:
+    """How many moments one block may return: about one per two minutes."""
+    return max(2, min(MAX_MOMENTS_PER_BLOCK, int(round(seconds / 120.0))))
+
+
+def _block_predict(quota: int) -> int:
+    """Answer size limit: one moment is 3 numbers, a category, <=10 words, a score and a <=60 char title."""
+    return 90 + TOKENS_PER_MOMENT * quota
+
+
+def _block_prompt(block: List[dict], cats: List[str], min_len: float, max_len: float, quota: int = 2) -> str:
     wanted = "\n".join(f"- {c}: {CATEGORIES[c][1]}" for c in cats)
-    lines = "\n".join(f"[{ln['i']}] {_fmt_t(ln['start'])} {ln['text']}" for ln in block if not ln["music"])
-    return f"""You are a top TikTok editor who cuts ANIME episodes into viral vertical shorts.
-Below is a ~3 minute piece of an episode transcript (Russian dub, recognized by speech-to-text, so
-some words may be wrong). Format of each line: [line number] minute:second text.
+    return f"""Ты монтажёр TikTok-канала аниме в русской озвучке. Ты режешь серии на вертикальные клипы по {min_len:.0f}–{max_len:.0f} секунд, которые досматривают до конца и пересылают друзьям.
 
-Find the single best moment for a {min_len:.0f}-{max_len:.0f} second short in this piece (at most 2 if
-there are two truly great ones). A great short has: a hook in the first seconds, rising tension or a
-joke setup, and a strong PAYOFF line (punchline, shocking reveal, epic declaration, emotional
-breakdown). It must be understandable without watching the episode.
+Ниже часть расшифровки серии (русский дубляж; текст распознан автоматически, поэтому слова и имена бывают искажены). Формат строки: [номер] минута:секунда текст. Пометка (громко) значит, что здесь крик, удар или пик музыки. Строки «— пауза —» и «— песня —» означают границу сцены.
 
-Wanted kinds of moments:
+Задача: выбери до {quota} лучших моментов из РАЗНЫХ сцен. Лучше меньше, но сильных. Если сильных моментов нет, верни пустой список.
+
+Сильный клип:
+1. Цепляет с первых 2 секунд: первая реплика сразу интригует (вызов, крик, странная или дерзкая фраза, острый вопрос), а не «привет», «итак» или «кстати».
+2. Имеет развязку: ключевую реплику (панчлайн, угрозу, признание, неожиданный поворот, срыв), ради которой клип досмотрят.
+3. Понятен без серии: человек, который не видел это аниме, поймёт, что происходит и почему это смешно, страшно или круто.
+4. Закончен: не начинается с ответа на вопрос, которого не слышно, и не обрывается посреди разговора.
+
+Какие моменты нужны:
 {wanted}
 
-Bad moments (score them 1-3): exposition, explaining rules/plans, small talk, greetings, calm
-conversation, recap of previous events, lines that only make sense with earlier context.
+Не подходят (оценка 1–4): объяснение правил мира и планов, инструктаж, пересказ прошлых событий, приветствия и бытовая болтовня, длинный спокойный монолог, реплики, понятные только тем, кто смотрел раньше.
 
-Score honestly from 1 to 10. 9-10: people would share it; 7-8: strong; 4-6: ordinary dialogue;
-1-3: boring. Most pieces of an episode are 3-6. If nothing here is above 5, return an empty list.
+Оценка score от 1 до 10, строго: 9–10 перешлют друзьям; 7–8 сильный момент; 5–6 обычный диалог; 1–4 скучно. Большая часть серии тянет на 3–6, не завышай. Моменты слабее 6 не возвращай.
 
-For each moment answer with LINE NUMBERS from the transcript:
-- key_line: the payoff line, the reason to watch;
-- first_line: where the build-up starts (usually a few lines before key_line, a line that starts a
-  new thought or exchange, never the middle of an answer);
-- last_line: key_line or 1-3 lines after it (a reaction), never cut a conversation mid-reply.
-"category" is one of: {", ".join(cats)}.
-"title": Russian, a short clickable hook, max 50 characters, no quotes, no hashtags.
-"why": Russian, one sentence why it will work.
+Для каждого момента укажи НОМЕРА строк из расшифровки:
+- key_line: ключевая реплика (развязка);
+- first_line: строка-крючок, с которой начать клип: начало реплики или обмена репликами за несколько строк до key_line, не середина ответа;
+- last_line: key_line или 1–3 строки после неё (реакция). От first_line до last_line по времени должно быть примерно {min_len:.0f}–{max_len:.0f} секунд;
+- category: одно из {", ".join(cats)};
+- why: не больше 10 слов, в чём крючок и развязка;
+- score: оценка;
+- title: заголовок-крючок на русском, не длиннее 60 символов, без кавычек, хэштегов и эмодзи, не выдаёт развязку.
 
-Transcript:
-{lines}
+Текст расшифровки не переписывай и не цитируй. Ответ: только JSON.
+
+Расшифровка:
+{_render_lines(block)}
 """
 
 
-def _rank_prompt(cands: List[dict], lines: List[dict]) -> str:
+def _rank_predict(n: int) -> int:
+    return 40 + 8 * n
+
+
+def _rank_prompt(cands: List[dict], lines: List[dict], num_ctx: int = DEFAULT_NUM_CTX) -> str:
+    """Candidates side by side, in the given order and without their block scores, so no order is suggested."""
+    room = (num_ctx - 700 - _rank_predict(len(cands))) * 0.5 * CHARS_PER_TOKEN
+    per = int(max(250, min(1500, room / max(1, len(cands)))))
     parts = []
     for k, c in enumerate(cands):
-        text = " ".join(ln["text"] for ln in lines[c["l0"]:c["l1"] + 1] if not ln["music"])
-        if len(text) > 700:
-            text = text[:700] + "…"
-        parts.append(f"#{k} ({c['category']}, {c['end'] - c['start']:.0f}s) {text}")
+        seg = [ln for ln in lines[c["l0"]:c["l1"] + 1] if not ln["music"]]
+        text = " / ".join(("➤ " if ln["i"] == c["key"] else "") + ln["text"] for ln in seg)
+        if len(text) > per:  # keep the start (the hook) and the part around the key line
+            head = text[: per // 3]
+            rest = per - len(head)
+            pos = max(0, text.find("➤"))
+            a = max(len(head), min(pos - rest // 2, len(text) - rest))
+            text = head + " … " + text[a:a + rest]
+        parts.append(f"#{k} ({c['category']}, {c['end'] - c['start']:.0f} с, с {_fmt_t(c['start'])}): {text}")
     joined = "\n\n".join(parts)
-    return f"""You are a top TikTok editor for an ANIME channel (Russian dub). Here are candidate clips
-from one episode. Rank them from the most viral to the least: strong payoff, emotion, humour or hype,
-understandable without context. Boring, calm or confusing clips go last.
-Return ALL ids in your order. For each, give a better Russian clickable title (max 50 chars,
-no quotes, no hashtags, no spoilers of character names in the first word).
+    return f"""Ты монтажёр TikTok-канала аниме в русской озвучке. Ниже кандидаты в клипы из одной серии: реплики идут через « / », значок ➤ стоит перед ключевой репликой.
 
-Candidates:
+Расставь ВСЕХ кандидатов от самого сильного к самому слабому. Сравнивай их между собой честно, по одним правилам:
+- цепляет ли начало в первые 2 секунды;
+- есть ли сильная развязка (панчлайн, поворот, угроза, признание, срыв);
+- понятно ли без просмотра серии;
+- эмоция, юмор или пафос сильнее, чем у остальных.
+Скучные, спокойные и непонятные без контекста ставь в конец. Если два кандидата из одной и той же сцены, высоко ставь только лучший из них.
+
+Ответ: только JSON вида {{"ranking": [номера кандидатов по порядку]}}, каждый номер один раз, без пояснений.
+
+Кандидаты:
 {joined}
 """
+
+
+# ---------------------------------------------------------------- blocks sized to the model's context
+
+def plan_blocks(lines: List[dict], num_ctx: int, cats: List[str] | None = None,
+                min_len: float = 25, max_len: float = 60) -> List[List[dict]]:
+    """Overlapping pieces of the episode, as long as the context allows.
+
+    One request (instructions + block + room for the answer) fills about TRANSCRIPT_SHARE (65%) of the
+    window; the rest is a safety margin, because the token count is only an estimate. Bigger num_ctx -> longer blocks -> fewer
+    slow calls and more of the episode seen at once (at 32k usually all of it). Neighbours overlap, so a
+    moment on a border is whole in one of them."""
+    cats = cats or DEFAULT_CATEGORIES
+    if not lines:
+        return []
+    overhead = _est_tokens(_block_prompt([], cats, min_len, max_len, MAX_MOMENTS_PER_BLOCK))
+    limit = num_ctx * TRANSCRIPT_SHARE  # the whole request: instructions + transcript + room for the answer
+    blocks, i, n = [], 0, len(lines)
+    while i < n:
+        j, used = i, 0
+        while j < n:
+            ln = lines[j]
+            cost = 0 if ln["music"] else _est_tokens(f"[{ln['i']}] {_fmt_t(ln['start'])} {ln['text']}\n")
+            seconds = ln["end"] - lines[i]["start"]
+            answer = _block_predict(_block_quota(seconds))
+            if j > i and j - i >= 8 and (overhead + used + cost + answer > limit or seconds > MAX_BLOCK_SEC):
+                break
+            used += cost
+            j += 1
+        blk = lines[i:j]
+        if sum(1 for ln in blk if not ln["music"]) >= 4:
+            blocks.append(blk)
+        if j >= n:
+            break
+        span = blk[-1]["end"] - blk[0]["start"]
+        # the overlap is 1-2 minutes, but never more than 40% of the block (tiny blocks must still move on)
+        back_to = blk[-1]["end"] - min(span * 0.4, max(BLOCK_OVERLAP_MIN, min(BLOCK_OVERLAP_MAX, span * 0.2)))
+        i = max(i + 1, next((k for k in range(i + 1, j) if lines[k]["start"] >= back_to), j))
+    return blocks
+
+
+# ---------------------------------------------------------------- candidates: dedupe and final choice
+
+def dedupe_candidates(cands: List[dict]) -> List[dict]:
+    """The same moment found in two overlapping blocks (or twice in one) is kept once, with the higher score.
+    Being found twice independently (by two different blocks) is a good sign: the survivor gets a small bonus."""
+    uniq = []
+    for c in sorted(cands, key=lambda c: -c["total"]):
+        twin = None
+        for u in uniq:
+            over = min(c["end"], u["end"]) - max(c["start"], u["start"])
+            shorter = min(c["end"] - c["start"], u["end"] - u["start"])
+            same_key = u["l0"] <= c["key"] <= u["l1"] and c["l0"] <= u["key"] <= c["l1"]
+            if over >= 0.3 * shorter or same_key:
+                twin = u
+                break
+        if twin is None:
+            uniq.append(c)
+        elif not twin.get("agree") and c.get("block") != twin.get("block"):  # two answers of one block do not count
+            twin["agree"] = 1
+            twin["total"] = round(twin["total"] + 0.5, 2)
+    return uniq
+
+
+def select_clips(pool: List[dict], max_clips: int, scene_gap: float = 120.0) -> List[dict]:
+    """The final clips: best first, never overlapping, and spread over the episode.
+
+    Pass 1 takes at most one clip per scene (clips closer than `scene_gap` count as one scene) and slightly
+    prefers a category that is not chosen yet. Pass 2 fills the free places with a second clip from a scene,
+    but only a strong one (model score 7+), and never a third."""
+    def mid(c):
+        return (c["start"] + c["end"]) / 2
+
+    def free(c, chosen):
+        return all(c["end"] + 5 <= o["start"] or c["start"] >= o["end"] + 5 for o in chosen)
+
+    chosen: List[dict] = []
+    rest = sorted(pool, key=lambda c: -c["total"])
+    while len(chosen) < max_clips:
+        ok = [c for c in rest if free(c, chosen) and all(abs(mid(c) - mid(o)) >= scene_gap for o in chosen)]
+        if not ok:
+            break
+        best = max(ok, key=lambda c: c["total"] - 0.4 * sum(1 for o in chosen if o["category"] == c["category"]))
+        chosen.append(best)
+        rest.remove(best)
+    for c in rest:
+        if len(chosen) >= max_clips:
+            break
+        if c["llm"] >= 7 and free(c, chosen) and sum(1 for o in chosen if abs(mid(c) - mid(o)) < scene_gap) < 2:
+            chosen.append(c)
+    return chosen
 
 
 # ---------------------------------------------------------------- fitting a moment to the length
@@ -400,16 +804,69 @@ def _cut_points(video_path: str, lines: List[dict], l0: int, l1: int) -> tuple[f
 
 # ---------------------------------------------------------------- main entry
 
-def find_highlights(words_data: List[dict], model_name: str = "llama3.1", categories: List[str] | None = None,
+def _eta_text(durations: List[float], calls_left: float) -> str:
+    """«осталось около N мин», from how long the previous model calls really took."""
+    if not durations:
+        return "загружаю нейросеть, первая часть самая долгая"
+    left = sum(durations) / len(durations) * calls_left
+    return f"осталось около {max(1, int(round(left / 60)))} мин" if left >= 45 else "осталось меньше минуты"
+
+
+def _candidate(m: dict, blk_ids: set, lines: List[dict], cats: List[str], min_len: float, max_len: float,
+               curve, ref: float) -> Optional[dict]:
+    """One answer item of the model -> a clip candidate fitted to the wanted length (None if unusable)."""
+    try:
+        key, a, z = int(m["key_line"]), int(m["first_line"]), int(m["last_line"])
+        score = float(m.get("score", 5))
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
+    if key not in blk_ids:
+        return None
+    # the model sometimes mixes up the order or points far away: keep it near the key line
+    a = max(key - 40, min(a, key))
+    z = min(key + 15, max(z, key), len(lines) - 1)
+    l0, l1 = _fit(lines, a, key, z, min_len, max_len)
+    if any(lines[k]["music"] for k in range(l0, l1 + 1)):
+        # trim song lines off the edges; drop if a song sits inside
+        while l0 < key and lines[l0]["music"]:
+            l0 += 1
+        while l1 > key and lines[l1]["music"]:
+            l1 -= 1
+        if any(lines[k]["music"] for k in range(l0, l1 + 1)):
+            return None
+    start, end = lines[l0]["start"], lines[l1]["end"]
+    if end - start < min(15.0, min_len * 0.6):
+        return None
+    ab = _audio_bonus(curve, start, end, ref)
+    tb = _text_bonus(lines, l0, l1)
+    llm = max(1.0, min(10.0, score))
+    title = re.sub(r"\s+", " ", str(m.get("title") or "")).strip().strip('"«»')
+    why = re.sub(r"\s+", " ", str(m.get("why") or "")).strip()
+    return {
+        "l0": l0, "l1": l1, "key": key, "start": start, "end": end,
+        "llm": llm, "audio": round(ab, 2), "lively": round(tb, 2), "total": round(llm + ab + tb, 2),
+        "category": m.get("category") if m.get("category") in cats else cats[0],
+        "title": title[:70] or "Момент", "why": why[:160],
+    }
+
+
+def find_highlights(words_data: List[dict], model_name: str = DEFAULT_MODEL, categories: List[str] | None = None,
                     min_len: float = 25, max_len: float = 60, max_clips: int = 6,
                     video_path: str | None = None, on_progress: Callable[[float], None] | None = None,
-                    report_path: str | None = None, cancel=None) -> List[dict]:
-    """Returns [{title, start, end, explanation, category, score(1-5)}] in timeline order."""
+                    report_path: str | None = None, cancel=None, num_ctx: int = DEFAULT_NUM_CTX,
+                    on_status: Callable[[str], None] | None = None) -> List[dict]:
+    """Returns [{title, start, end, explanation, category, score(1-5)}] in timeline order.
+
+    An empty list means the AI honestly found nothing worth a clip. When the AI could not work at all
+    (Ollama is off, the model is not installed, not enough memory, broken answers) AnalysisError is raised
+    with a Russian text for the user. The model is unloaded from memory when the analysis ends or fails."""
     progress = on_progress or (lambda p: None)
+    status = on_status or (lambda text: None)
     cats = [c for c in (categories or DEFAULT_CATEGORIES) if c in CATEGORIES] or DEFAULT_CATEGORIES
     min_len = float(min_len)
     max_len = float(max(max_len, min_len + 5))
     max_clips = max(1, int(max_clips or 6))
+    num_ctx = normalize_num_ctx(num_ctx)
 
     words = clean_words(words_data)
     if len(words) < 10:
@@ -419,84 +876,96 @@ def find_highlights(words_data: List[dict], model_name: str = "llama3.1", catego
     music = sum(1 for ln in lines if ln["music"])
     print(f"Transcript: {len(words)} words, {len(lines)} lines ({music} look like songs and are skipped).")
 
+    # fail early and clearly if Ollama is off or the model is missing (before the slow audio analysis)
+    model_name = resolve_model(model_name, installed_models())
+
     curve = loudness_curve(video_path) if video_path else None
     ref = _speech_ref(curve, lines)
+    if curve:
+        for ln in lines:
+            ln["loud"] = not ln["music"] and _audio_bonus(curve, ln["start"], ln["end"], ref) >= 1.5
     progress(0.05)
 
-    # blocks of ~3 min with 1 min overlap
-    blocks, t, total = [], lines[0]["start"], lines[-1]["end"]
-    while t < total:
-        blk = [ln for ln in lines if t <= ln["start"] < t + 180]
-        if sum(1 for ln in blk if not ln["music"]) >= 4:
-            blocks.append(blk)
-        t += 120
+    blocks = plan_blocks(lines, num_ctx, cats, min_len, max_len)
+    if not blocks:
+        print("ИИ: в серии почти нет речи, искать моменты негде.")
+        return []
+    state = {"asked": False}
+    try:
+        return _analyze(lines, blocks, model_name, cats, min_len, max_len, max_clips, num_ctx, curve, ref,
+                        video_path, report_path, cancel, progress, status, state)
+    finally:
+        if state["asked"]:
+            # give the video memory back to Whisper / FFmpeg (also after an error or a cancel)
+            # (after a cancel do not hang on Ollama for long: it may still be busy with the dropped request)
+            unload_model(model_name, 15.0 if cancel is not None and cancel.is_set() else 60.0)
 
-    print(f"Analyzing {len(blocks)} parts of the episode with local Ollama AI ({model_name})...")
-    cands = []
-    for b, blk in enumerate(blocks):
+
+def _analyze(lines, blocks, model_name, cats, min_len, max_len, max_clips, num_ctx, curve, ref,
+             video_path, report_path, cancel, progress, status, state) -> List[dict]:
+    def check_cancel():
         if cancel is not None and cancel.is_set():
-            from video_editor import Cancelled
-            raise Cancelled()
-        res = _ask(model_name, _block_prompt(blk, cats, min_len, max_len), _BLOCK_SCHEMA)
+            raise _cancelled()
+
+    total = len(blocks)
+    print(f"ИИ ({model_name}, контекст {num_ctx}) читает серию: частей {total}, "
+          f"примерно по {(blocks[0][-1]['end'] - blocks[0][0]['start']) / 60:.0f} мин.")
+    schema = _block_schema(cats)
+    cands, calls, durations, failed, last_error = [], [], [], 0, None
+    for b, blk in enumerate(blocks):
+        check_cancel()
+        span = blk[-1]["end"] - blk[0]["start"]
+        quota = _block_quota(span)
+        note = f"часть {b + 1} из {total} · {_eta_text(durations, total - b + 0.5)}"
+        status(note)
+        print(f"ИИ читает: {note} ({_fmt_t(blk[0]['start'])}–{_fmt_t(blk[-1]['end'])})")
+        t0 = time.time()
+        state["asked"] = True
+        try:
+            res = _ask(model_name, _block_prompt(blk, cats, min_len, max_len, quota), schema,
+                       num_predict=_block_predict(quota), num_ctx=num_ctx, calls=calls, cancel=cancel)
+        except BadAnswer as e:
+            failed += 1
+            last_error = e
+            res = {}
+            print(f"Ошибка ИИ в части {b + 1} из {total}: {e} Эту часть пропускаю.")
+        durations.append(time.time() - t0)
         ids = {ln["i"] for ln in blk if not ln["music"]}
-        for m in (res.get("moments") or [])[:2]:
-            try:
-                key, a, z = int(m["key_line"]), int(m["first_line"]), int(m["last_line"])
-                score = float(m.get("score", 5))
-            except (KeyError, TypeError, ValueError):
-                continue
-            if key not in ids:
-                continue
-            # the model sometimes mixes up the order or points far away: keep it near the key line
-            a = max(key - 40, min(a, key))
-            z = min(key + 15, max(z, key), len(lines) - 1)
-            l0, l1 = _fit(lines, a, key, z, min_len, max_len)
-            if any(lines[k]["music"] for k in range(l0, l1 + 1)):
-                # trim song lines off the edges; drop if a song sits inside
-                while l0 < key and lines[l0]["music"]:
-                    l0 += 1
-                while l1 > key and lines[l1]["music"]:
-                    l1 -= 1
-                if any(lines[k]["music"] for k in range(l0, l1 + 1)):
-                    continue
-            start, end = lines[l0]["start"], lines[l1]["end"]
-            if end - start < min(15.0, min_len * 0.6):
-                continue
-            ab = _audio_bonus(curve, start, end, ref)
-            tb = _text_bonus(lines, l0, l1)
-            cat = m.get("category") if m.get("category") in cats else cats[0]
-            cands.append({
-                "l0": l0, "l1": l1, "key": key, "start": start, "end": end,
-                "llm": max(1.0, min(10.0, score)), "audio": round(ab, 2), "lively": round(tb, 2),
-                "total": round(max(1.0, min(10.0, score)) + ab + tb, 2),
-                "category": cat, "title": str(m.get("title") or "").strip().strip('"«»') or "Момент",
-                "why": str(m.get("why") or "").strip(),
-            })
-        progress(0.05 + 0.8 * (b + 1) / max(1, len(blocks)))
+        moments = res.get("moments")
+        for m in (moments if isinstance(moments, list) else [])[:quota]:
+            c = _candidate(m, ids, lines, cats, min_len, max_len, curve, ref) if isinstance(m, dict) else None
+            if c:
+                c["block"] = b + 1
+                cands.append(c)
+        progress(0.05 + 0.8 * (b + 1) / total)
+    if failed == total:
+        raise AnalysisError(f"ИИ не смог разобрать серию: {last_error}")
 
-    # merge duplicates from overlapping blocks: keep the better one
-    cands.sort(key=lambda c: -c["total"])
-    uniq = []
-    for c in cands:
-        if all(min(c["end"], u["end"]) - max(c["start"], u["start"]) < 0.3 * (c["end"] - c["start"]) for u in uniq):
-            uniq.append(c)
-    pool = [c for c in uniq if c["llm"] >= 5] or uniq
-    pool = pool[: max(max_clips * 2, 8)]
+    uniq = dedupe_candidates(cands)
+    # only moments the model itself calls good; if there are none, at most two "ordinary" ones
+    pool = [c for c in uniq if c["llm"] >= 6] or [c for c in uniq if c["llm"] >= 5][:2]
+    pool = sorted(pool[: min(14, max(max_clips * 2, 8))], key=lambda c: c["start"])
 
-    # compare the best ones side by side
+    # compare the best ones side by side (block scores are not comparable between blocks)
     if len(pool) > 1:
-        res = _ask(model_name, _rank_prompt(pool, lines), _RANK_SCHEMA, num_predict=900)
+        check_cancel()
+        status(f"сравниваю {len(pool)} лучших моментов · {_eta_text(durations, 0.5)}")
+        print(f"ИИ сравнивает между собой {len(pool)} лучших моментов...")
+        try:
+            res = _ask(model_name, _rank_prompt(pool, lines, num_ctx), _RANK_SCHEMA,
+                       num_predict=_rank_predict(len(pool)), num_ctx=num_ctx, calls=calls, cancel=cancel)
+        except AnalysisError as e:  # ranking is optional: the block results are not thrown away
+            res = {}
+            print(f"Ошибка ИИ при сравнении моментов: {e} Беру оценки по частям.")
         order = []
-        for r in res.get("ranking") or []:
+        ranking = res.get("ranking")
+        for r in ranking if isinstance(ranking, list) else []:
             try:
-                k = int(r["id"])
-            except (KeyError, TypeError, ValueError):
+                k = int(r["id"]) if isinstance(r, dict) else int(r)
+            except (KeyError, TypeError, ValueError, OverflowError):
                 continue
             if 0 <= k < len(pool) and k not in order:
                 order.append(k)
-                title = str(r.get("title") or "").strip().strip('"«»')
-                if 3 <= len(title) <= 70:
-                    pool[k]["title"] = title
         if order:
             n = len(pool)
             for pos, k in enumerate(order):
@@ -508,14 +977,7 @@ def find_highlights(words_data: List[dict], model_name: str = "llama3.1", catego
                     c["total"] = round(c["total"] * 0.5, 2)
     progress(0.92)
 
-    # choose the best non-overlapping ones (5 s gap between clips)
-    pool.sort(key=lambda c: -c["total"])
-    chosen = []
-    for c in pool:
-        if len(chosen) >= max_clips:
-            break
-        if all(c["end"] + 5 <= o["start"] or c["start"] >= o["end"] + 5 for o in chosen):
-            chosen.append(c)
+    chosen = select_clips(pool, max_clips, scene_gap=max(120.0, 2 * max_len))
 
     result = []
     for c in chosen:
@@ -531,13 +993,20 @@ def find_highlights(words_data: List[dict], model_name: str = "llama3.1", catego
         })
         print(f"Found highlight: '{c['title']}' ({start:.1f}s - {end:.1f}s), score {c['total']}")
     result.sort(key=lambda x: x["start"])
+    if not result and failed:
+        # part of the episode was never read properly: this is a failure, not "nothing found"
+        raise AnalysisError(f"ИИ не смог разобрать {failed} из {total} частей серии и в остальных ничего не нашёл: {last_error}")
+    if not result:
+        print("ИИ прочитал серию и не нашёл сильных моментов.")
 
     if report_path:
         try:
             os.makedirs(os.path.dirname(report_path) or ".", exist_ok=True)
             with open(report_path, "w", encoding="utf-8") as f:
                 json.dump({
-                    "model": model_name, "categories": cats, "min_len": min_len, "max_len": max_len,
+                    "model": model_name, "num_ctx": num_ctx, "categories": cats, "min_len": min_len, "max_len": max_len,
+                    "blocks": [[round(blk[0]["start"], 1), round(blk[-1]["end"], 1)] for blk in blocks],
+                    "calls": calls, "failed_blocks": failed,
                     "song_lines": [[round(ln["start"], 1), ln["text"]] for ln in lines if ln["music"]],
                     "candidates": [{**{k: v for k, v in c.items() if k not in ("l0", "l1", "key")},
                                     "key_line": lines[c["key"]]["text"],
