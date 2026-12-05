@@ -1,4 +1,5 @@
 """Moment picker tests. Ollama is always a fake (see conftest.py); no model, Whisper or FFmpeg is run."""
+import contextlib
 import json
 
 import httpx
@@ -6,7 +7,7 @@ import pytest
 
 import analyzer
 from analyzer import AnalysisError, BadAnswer
-from conftest import answer, moment, response
+from conftest import answer, moment, prompt_line_ids, response
 
 
 def span(blk):
@@ -18,16 +19,16 @@ def span(blk):
 def test_blocks_grow_with_context(lines):
     plans = {ctx: analyzer.plan_blocks(lines, ctx) for ctx in analyzer.NUM_CTX_CHOICES}
     n8, n16, n32 = (len(plans[c]) for c in (8192, 16384, 32768))
-    # synthetic 24-minute episode:  8k -> ~8 min blocks,  16k -> ~18 min,  32k -> the whole episode at once
-    assert (n8, n16, n32) == (4, 2, 1)
-    assert span(plans[8192][0]) < span(plans[16384][0]) < span(plans[32768][0])
-    assert 420 <= span(plans[8192][0]) <= 540 and 1000 <= span(plans[16384][0]) <= 1200
-    # a block fills about 60-70% of the context (estimated tokens of the whole request)
+    # synthetic 24-minute episode: blocks are capped at 8 minutes whatever the context is, only 8k is shorter
+    assert n8 >= n16 == n32 and 3 <= n16 <= 5
+    assert span(plans[8192][0]) <= span(plans[16384][0]) == span(plans[32768][0])
+    assert 300 <= span(plans[8192][0]) <= analyzer.MAX_BLOCK_SEC and 420 <= span(plans[16384][0]) <= analyzer.MAX_BLOCK_SEC + 30
+    # a block never fills more than ~70% of the context (estimated tokens of the whole request)
     for ctx in (8192, 16384):
         blk = plans[ctx][0]
         quota = analyzer._block_quota(span(blk))
         prompt = analyzer._block_prompt(blk, analyzer.DEFAULT_CATEGORIES, 25, 60, quota)
-        assert 0.58 <= (analyzer._est_tokens(prompt) + analyzer._block_predict(quota)) / ctx <= 0.70
+        assert (analyzer._est_tokens(prompt) + analyzer._block_predict(quota)) / ctx <= 0.70
 
 
 @pytest.mark.parametrize("ctx", analyzer.NUM_CTX_CHOICES)
@@ -64,7 +65,7 @@ def test_request_body(fake):
     body = o.posts[0]
     assert body["model"] == "qwen-uncensored"
     assert body["think"] is False
-    assert body["stream"] is False
+    assert body["stream"] is True
     assert body["keep_alive"] == "30m"
     assert body["format"] == schema
     opt = body["options"]
@@ -253,9 +254,9 @@ def test_defaults():
     import inspect
     sig = inspect.signature(analyzer.find_highlights)
     assert sig.parameters["model_name"].default == "qwen-uncensored"
-    assert sig.parameters["num_ctx"].default == 32768
-    assert analyzer.normalize_num_ctx("16384") == 16384
-    assert analyzer.normalize_num_ctx("999") == 32768 and analyzer.normalize_num_ctx(None) == 32768
+    assert sig.parameters["num_ctx"].default == 16384 == analyzer.DEFAULT_NUM_CTX
+    assert analyzer.normalize_num_ctx("32768") == 32768
+    assert analyzer.normalize_num_ctx("999") == 16384 and analyzer.normalize_num_ctx(None) == 16384
 
 
 # ------------------------------------------------------------------ dedupe / diversity
@@ -334,7 +335,9 @@ def test_find_highlights_contract_progress_and_unload(fake, words, tmp_path, mon
     total = len(o.blocks)
     assert total == len(analyzer.plan_blocks(analyzer._split_lines(analyzer.clean_words(words)), 8192)) == 4
     assert notes[0].startswith(f"часть 1 из {total}")
-    assert f"часть {total} из {total}" in notes[total - 1] and "остал" in notes[total - 1]
+    waits = [n for n in notes if "читает текст" in n]
+    assert len(waits) == total and f"часть {total} из {total}" in waits[-1] and "остал" in waits[-1]
+    assert any("ИИ пишет ответ" in n for n in notes), "the status follows the streamed answer"
     assert "сравниваю" in notes[-1]
     assert prog == sorted(prog) and prog[-1] == 1.0
     # one ranking call, then exactly one unload, and it is the last request
@@ -347,13 +350,78 @@ def test_find_highlights_contract_progress_and_unload(fake, words, tmp_path, mon
     assert data["model"] == "qwen-uncensored" and len(data["calls"]) == total + 1 and data["chosen"] == res
 
 
-def test_fewer_calls_with_bigger_context(fake, words):
+def test_block_count_does_not_depend_on_a_big_context(fake, words):
     counts = {}
-    for ctx in (8192, 32768):
+    for ctx in (8192, 16384, 32768):
         o = fake(moments=lambda ids, n: [])
         analyzer.find_highlights(words, num_ctx=ctx)
         counts[ctx] = len(o.blocks)
-    assert counts[32768] < counts[8192] / 2
+    assert counts[16384] == counts[32768] >= 3 and counts[8192] >= counts[16384]
+
+
+def test_memory_share_is_logged_once_and_goes_to_the_report(fake, words, tmp_path, capsys):
+    o = fake(moments=lambda ids, n: [])
+    o.ps_size, o.ps_vram = 11 * 1024 ** 3, 9 * 1024 ** 3
+    report = tmp_path / "r.json"
+    analyzer.find_highlights(words, report_path=str(report))
+    assert o.gets.count(analyzer.OLLAMA_BASE + "/api/ps") == 1, "asked after the first call only"
+    out = capsys.readouterr().out
+    assert "Нейросеть в памяти: 11.0 ГБ, на видеокарте 82%" in out and "на процессоре" in out
+    assert json.loads(report.read_text(encoding="utf-8"))["memory"] == {"size_gb": 11.0, "vram_gb": 9.0, "gpu_percent": 82}
+
+
+def test_memory_check_failure_does_not_break_the_analysis(fake, words, monkeypatch):
+    o = fake(moments=lambda ids, n: [])
+    real_get = o.get
+
+    def get(url, **kw):
+        if url.endswith("/api/ps"):
+            raise httpx.ConnectError("no")
+        return real_get(url, **kw)
+
+    monkeypatch.setattr(analyzer.httpx, "get", get)
+    assert analyzer.find_highlights(words) == [] and o.blocks
+
+
+def test_one_stalled_part_is_skipped_but_the_rest_is_kept(fake, words):
+    o = fake(moments=lambda ids, n: [moment(ids, 0.5)])
+    o.queue.append(analyzer.Stalled("Нейросеть «m» замолчала посреди ответа"))   # the first part hangs
+    res = analyzer.find_highlights(words, num_ctx=8192)
+    assert res and len(o.blocks) >= 3
+
+
+def test_all_parts_stalled_is_an_error(fake, words):
+    o = fake()
+    o.queue.extend(analyzer.Stalled("замолчала") for _ in range(10))
+    with pytest.raises(AnalysisError, match="не смог разобрать серию"):
+        analyzer.find_highlights(words, num_ctx=8192)
+    assert len(o.unloads) == 1
+
+
+def test_never_started_on_the_first_part_stops_at_once(fake, words):
+    o = fake(moments=lambda ids, n: [moment(ids, 0.5)])
+    o.queue.append(analyzer.NeverStarted("не начала отвечать за 15 мин"))
+    with pytest.raises(AnalysisError, match="не начала отвечать"):
+        analyzer.find_highlights(words, num_ctx=8192)
+    assert len(o.blocks) == 1, "the other parts are not tried: they would hang the same way"
+    assert len(o.unloads) == 1
+
+
+def test_never_started_after_a_good_part_only_skips_that_part(fake, words):
+    o = fake(moments=lambda ids, n: [moment(ids, 0.5)])
+    o.queue.extend([None, analyzer.NeverStarted("не начала отвечать")])  # part 1 works, part 2 hangs
+    res = analyzer.find_highlights(words, num_ctx=8192)
+    assert res and len(o.blocks) >= 3
+
+
+@pytest.mark.parametrize("err", [AnalysisError("Ollama не запущена"), AnalysisError("не установлена"),
+                                 AnalysisError("Ollama не хватило памяти")])
+def test_fatal_errors_still_stop_at_once(fake, words, err):
+    o = fake(moments=lambda ids, n: [moment(ids, 0.5)])
+    o.queue.append(err)
+    with pytest.raises(AnalysisError) as e:
+        analyzer.find_highlights(words, num_ctx=8192)
+    assert e.value is err and len(o.blocks) == 1
 
 
 def test_short_transcript_makes_no_calls(fake):
@@ -423,11 +491,11 @@ def test_garbage_numbers_from_the_model_are_ignored(fake, words):
 
 # ------------------------------------------------------------------ cancel
 
-def test_whole_episode_in_one_call_at_32k(fake, words):
+def test_episode_is_read_in_short_parts_even_at_32k(fake, words):
     o = fake(moments=lambda ids, n: [moment(ids, 0.1), moment(ids, 0.5, score=9), moment(ids, 0.9, score=7)])
     res = analyzer.find_highlights(words, num_ctx=32768, max_clips=6)
-    assert len(o.blocks) == 1 and len(res) == 3
-    assert "до 12 лучших" in o.blocks[0]["prompt"], "a long block may return more moments"
+    assert 3 <= len(o.blocks) <= 5 and len(res) >= 3
+    assert all(len(prompt_line_ids(b["prompt"])) < len(analyzer._split_lines(analyzer.clean_words(words))) for b in o.blocks)
 
 
 def test_cancel_interrupts_a_running_request(fake, words, monkeypatch):
@@ -442,11 +510,13 @@ def test_cancel_interrupts_a_running_request(fake, words, monkeypatch):
             self.closed = threading.Event()
             clients.append(self)
 
-        def post(self, url, json=None, **kw):
+        @contextlib.contextmanager
+        def stream(self, method, url, json=None, **kw):
             o.posts.append(dict(json))
             started.set()
             release.wait(30)  # the model "thinks" until the test ends
             raise httpx.ReadError("connection closed")
+            yield
 
         def close(self):
             self.closed.set()
