@@ -58,6 +58,26 @@ def test_save_keeps_ctx_v2_even_if_the_page_sends_false(app_mod):
     assert a._settings["ctx_v2"] is True
 
 
+def test_migration_is_written_to_disk_at_start(app_mod):
+    write(app_mod, {"num_ctx": 32768})
+    a = api(app_mod)
+    assert app_mod.persist_ctx_migration(a._settings) is True
+    app_mod.save_settings_file(a._settings)
+    assert json.load(open(app_mod.SETTINGS_FILE, encoding="utf-8"))["num_ctx"] == 16384
+    assert app_mod.persist_ctx_migration(a._settings) is False, "already on disk: nothing to write"
+
+
+def test_init_saves_the_migration(app_mod, monkeypatch):
+    write(app_mod, {"num_ctx": 32768, "model_migrated": True})
+    a = api(app_mod)
+    for name in ("_logos", "_music", "_channel"):
+        monkeypatch.setattr(app_mod.Api, name, lambda self: [])
+    monkeypatch.setattr(app_mod.style_mod, "load_presets", lambda: {})
+    monkeypatch.setattr(app_mod.style_mod, "list_fonts", lambda: [])
+    a.init()
+    assert json.load(open(app_mod.SETTINGS_FILE, encoding="utf-8")) ["num_ctx"] == 16384
+
+
 def test_fresh_install_gets_16k(app_mod):
     assert not os.path.exists(app_mod.SETTINGS_FILE)
     s = app_mod.load_settings()

@@ -269,3 +269,28 @@ def test_ps_errors_are_ignored(stub):
     assert analyzer.ollama_memory("m") is None
     stub.ps_status, stub.ps = 200, {"models": [{"name": "m", "size": 0}]}
     assert analyzer.ollama_memory("m") is None
+
+
+def test_memory_share_goes_into_the_timer_error_and_the_log_once(stub, capsys):
+    stub.ps = {"models": [{"name": "m", "size": 13 * GB, "size_vram": 8 * GB}]}
+    stub.plans.append(lambda h: (h.start(), h.pause(5)))
+    mem = {"info": None, "logged": False}
+    with pytest.raises(analyzer.Stalled) as e:
+        ask(mem=mem)
+    assert "на видеокарте 62%" in str(e.value) and "на процессоре" in str(e.value)
+    assert capsys.readouterr().out.count("Нейросеть в памяти") == 1, "logged once"
+
+
+def test_memory_share_is_logged_on_the_first_piece(stub, capsys):
+    stub.ps = {"models": [{"name": "m", "size": 4 * GB, "size_vram": 4 * GB}]}
+
+    def slow(h):
+        h.start()
+        h.send(chunk(ANSWER))
+        REAL_HTTPX.sleep(0.4)
+        h.send(done())
+
+    stub.plans.append(slow)
+    mem = {"info": None, "logged": False}
+    assert ask(mem=mem) == {"moments": []}
+    assert mem["info"]["gpu_percent"] == 100 and capsys.readouterr().out.count("Нейросеть в памяти") == 1

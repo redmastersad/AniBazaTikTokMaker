@@ -214,6 +214,16 @@ def migrate_model_setting(s: dict) -> bool:
     return True
 
 
+def persist_ctx_migration(s: dict) -> bool:
+    """True if settings.json on disk has no `ctx_v2` yet: the 32k -> 16k move is then written at once (bot.py
+    reads the file too and must see 16384)."""
+    try:
+        with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
+            return "ctx_v2" not in json.load(f)
+    except Exception:
+        return True
+
+
 def save_settings_file(s: dict):
     tmp = SETTINGS_FILE + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
@@ -584,7 +594,7 @@ class Api:
 
     # --- boot
     def init(self):
-        if migrate_model_setting(self._settings):
+        if migrate_model_setting(self._settings) | persist_ctx_migration(self._settings):
             save_settings_file(self._settings)
         return {
             "settings": self._settings,

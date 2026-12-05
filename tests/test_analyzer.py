@@ -383,6 +383,31 @@ def test_memory_check_failure_does_not_break_the_analysis(fake, words, monkeypat
     assert analyzer.find_highlights(words) == [] and o.blocks
 
 
+def test_one_stalled_part_is_skipped_but_the_rest_is_kept(fake, words):
+    o = fake(moments=lambda ids, n: [moment(ids, 0.5)])
+    o.queue.append(analyzer.Stalled("Нейросеть «m» замолчала посреди ответа"))   # the first part hangs
+    res = analyzer.find_highlights(words, num_ctx=8192)
+    assert res and len(o.blocks) >= 3
+
+
+def test_all_parts_stalled_is_an_error(fake, words):
+    o = fake()
+    o.queue.extend(analyzer.Stalled("замолчала") for _ in range(10))
+    with pytest.raises(AnalysisError, match="не смог разобрать серию"):
+        analyzer.find_highlights(words, num_ctx=8192)
+    assert len(o.unloads) == 1
+
+
+@pytest.mark.parametrize("err", [AnalysisError("Ollama не запущена"), AnalysisError("не установлена"),
+                                 AnalysisError("Ollama не хватило памяти")])
+def test_fatal_errors_still_stop_at_once(fake, words, err):
+    o = fake(moments=lambda ids, n: [moment(ids, 0.5)])
+    o.queue.append(err)
+    with pytest.raises(AnalysisError) as e:
+        analyzer.find_highlights(words, num_ctx=8192)
+    assert e.value is err and len(o.blocks) == 1
+
+
 def test_short_transcript_makes_no_calls(fake):
     o = fake()
     assert analyzer.find_highlights([{"word": " Привет.", "start": 0.0, "end": 0.5}]) == []
