@@ -144,7 +144,7 @@ def test_slow_chunks_report_tokens(stub):
 def test_no_first_chunk_times_out_with_a_clear_message(stub):
     stub.plans.append(lambda h: (h.start(), h.pause(5)))
     t0 = time.time()
-    with pytest.raises(AnalysisError) as e:
+    with pytest.raises(analyzer.NeverStarted) as e:
         ask()
     assert time.time() - t0 < 4
     assert "не начала отвечать" in str(e.value) and "видеопамяти" in str(e.value) and "контекст" in str(e.value)
@@ -161,6 +161,7 @@ def test_stall_in_the_middle_of_the_answer(stub):
     with pytest.raises(AnalysisError) as e:
         ask()
     assert "замолчала посреди ответа" in str(e.value) and "не начала" not in str(e.value)
+    assert isinstance(e.value, analyzer.Stalled) and not isinstance(e.value, analyzer.NeverStarted)
 
 
 def test_error_line_in_the_stream(stub):
@@ -275,7 +276,7 @@ def test_memory_share_goes_into_the_timer_error_and_the_log_once(stub, capsys):
     stub.ps = {"models": [{"name": "m", "size": 13 * GB, "size_vram": 8 * GB}]}
     stub.plans.append(lambda h: (h.start(), h.pause(5)))
     mem = {"info": None, "logged": False}
-    with pytest.raises(analyzer.Stalled) as e:
+    with pytest.raises(analyzer.NeverStarted) as e:
         ask(mem=mem)
     assert "на видеокарте 62%" in str(e.value) and "на процессоре" in str(e.value)
     assert capsys.readouterr().out.count("Нейросеть в памяти") == 1, "logged once"
