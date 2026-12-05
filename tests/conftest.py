@@ -170,7 +170,8 @@ class FakeOllama:
             item = self.queue.pop(0)
             if isinstance(item, Exception):
                 raise item
-            return item
+            if item is not None:   # None = answer this call normally
+                return item
         if "moments" in body["format"]["properties"]:
             return answer({"moments": self.moments(prompt_line_ids(body["prompt"]), len(self.blocks))})
         n = len(re.findall(r"^#\d+ ", body["prompt"], flags=re.M))

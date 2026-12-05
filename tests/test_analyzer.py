@@ -398,6 +398,22 @@ def test_all_parts_stalled_is_an_error(fake, words):
     assert len(o.unloads) == 1
 
 
+def test_never_started_on_the_first_part_stops_at_once(fake, words):
+    o = fake(moments=lambda ids, n: [moment(ids, 0.5)])
+    o.queue.append(analyzer.NeverStarted("не начала отвечать за 15 мин"))
+    with pytest.raises(AnalysisError, match="не начала отвечать"):
+        analyzer.find_highlights(words, num_ctx=8192)
+    assert len(o.blocks) == 1, "the other parts are not tried: they would hang the same way"
+    assert len(o.unloads) == 1
+
+
+def test_never_started_after_a_good_part_only_skips_that_part(fake, words):
+    o = fake(moments=lambda ids, n: [moment(ids, 0.5)])
+    o.queue.extend([None, analyzer.NeverStarted("не начала отвечать")])  # part 1 works, part 2 hangs
+    res = analyzer.find_highlights(words, num_ctx=8192)
+    assert res and len(o.blocks) >= 3
+
+
 @pytest.mark.parametrize("err", [AnalysisError("Ollama не запущена"), AnalysisError("не установлена"),
                                  AnalysisError("Ollama не хватило памяти")])
 def test_fatal_errors_still_stop_at_once(fake, words, err):

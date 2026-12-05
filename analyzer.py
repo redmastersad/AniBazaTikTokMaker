@@ -249,6 +249,11 @@ class Stalled(AnalysisError):
     «Ollama is off», «no such model» and «out of memory» are plain AnalysisError and stop the analysis at once."""
 
 
+class NeverStarted(Stalled):
+    """The model did not produce a single piece within FIRST_CHUNK_TIMEOUT. If no part has worked yet, the next
+    parts would hang the same way, so the analysis stops instead of waiting that long for every part."""
+
+
 _MSG_NOT_RUNNING = ("Ollama не запущена: не могу подключиться к localhost:11434. "
                     "Открой программу Ollama (значок в трее) и запусти нарезку ещё раз.")
 
@@ -474,7 +479,7 @@ def _post(body: dict, cancel=None, on_tokens: Callable[[int], None] | None = Non
             hint = ("уменьши «Память нейросети (контекст)» в Настройках или выбери модель полегче.")
             if st["lines"] == 0 and now - t0 > FIRST_CHUNK_TIMEOUT:
                 drop()
-                raise Stalled(
+                raise NeverStarted(
                     f"Нейросеть «{model}» не начала отвечать за {_minutes(FIRST_CHUNK_TIMEOUT)} мин — скорее всего "
                     f"не хватает видеопамяти (модель грузится или читает текст на процессоре): {hint}" + probe())
             if st["lines"] and now - st["last"] > STALL_TIMEOUT:
@@ -1086,6 +1091,8 @@ def _analyze(lines, blocks, model_name, cats, min_len, max_len, max_clips, num_c
                 if mem["info"]:
                     print(memory_note(mem["info"]))
         except (BadAnswer, Stalled) as e:
+            if isinstance(e, NeverStarted) and failed == b:  # nothing has worked yet: the rest would hang too
+                raise AnalysisError(f"ИИ не смог разобрать серию: {e}") from None
             failed += 1
             last_error = e
             res = {}
