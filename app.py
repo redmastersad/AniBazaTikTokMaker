@@ -105,6 +105,7 @@ DEFAULT_SETTINGS = {
     "out_dir": os.path.join(APP_DIR, "output"),
     "ollama_model": DEFAULT_MODEL,
     "num_ctx": DEFAULT_NUM_CTX,   # context window of the AI model: 8192 / 16384 / 32768
+    "ctx_v2": False,              # the old 32768 default was moved to 16384 once (set True by load_settings)
     "model_migrated": False,      # an old llama3.1 setting was already moved to the new default once
     "whisper_model": "large-v3",
     "categories": list(DEFAULT_CATEGORIES),
@@ -180,6 +181,11 @@ def load_settings() -> dict:
     if not s.get("out_dir"):
         s["out_dir"] = DEFAULT_SETTINGS["out_dir"]
     s["num_ctx"] = normalize_num_ctx(s.get("num_ctx"))
+    if "ctx_v2" not in data:
+        # one-time: 32k used to be the default and now only costs memory (the episode is read in 8-minute parts)
+        if s["num_ctx"] == 32768:
+            s["num_ctx"] = 16384
+    s["ctx_v2"] = True
     if "ollama_model" not in data:
         s["model_migrated"] = True  # a fresh install already has the new default
     return s
@@ -678,6 +684,8 @@ class Api:
                 if v != merged.get(k):
                     merged["model_migrated"] = True  # the user picked a model: never switch it for them again
                 merged[k] = v
+            elif k == "ctx_v2":
+                merged[k] = bool(v) or merged.get(k, False)
             elif k == "model_migrated":
                 merged[k] = bool(v) or merged.get(k, False)
             elif k in DEFAULT_SETTINGS:
