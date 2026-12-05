@@ -8,9 +8,9 @@ How it works (each step fixes a reason the old version picked bad moments):
 2. The words are split into numbered LINES (sentence ends and pauses). The model never writes
    timestamps and never re-quotes the text: it answers with line numbers, so every clip starts and
    ends on a whole phrase and the (slow) answer stays short.
-3. The episode is read in overlapping blocks sized to the model's context (num_ctx): a block fills
-   about 65% of the window, so 8k reads ~6 minutes at once and 32k usually the whole episode in one
-   call. For every block the model returns the best moments (about one per two minutes) with a 1-10
+3. The episode is read in overlapping blocks (at most MAX_BLOCK_SEC = 8 minutes, and never more than
+   about 65% of the model's context window num_ctx, so 8k gives ~6-minute blocks). A 22-minute episode is
+   3-4 calls: every call is short, shows its progress and one bad answer costs only one block. For every block the model returns the best moments (about one per two minutes) with a 1-10
    score, the key line (the punchline), a short title and a very short reason. Loud lines, long
    pauses and songs are marked in the text the model reads.
 4. Every candidate is fitted to the wanted length around its key line (build-up before it, a
@@ -53,21 +53,29 @@ except Exception:  # pragma: no cover
 OLLAMA_BASE = "http://localhost:11434"
 OLLAMA_URL = OLLAMA_BASE + "/api/generate"
 OLLAMA_TAGS_URL = OLLAMA_BASE + "/api/tags"
+OLLAMA_PS_PATH = "/api/ps"
 
 DEFAULT_MODEL = "qwen-uncensored"   # the team's local Qwen 27B (Q4_K_M, 17 GB)
 LEGACY_MODEL = "llama3.1"           # the default of older versions, still in old settings.json files
 PUBLIC_MODEL = "qwen3.5:27b"        # the same size of Qwen from the Ollama library, for everyone else in the team
 # what to use when the chosen model is not installed: best first (then any other qwen, llama3.1, anything)
 MODEL_PREFERENCE = (DEFAULT_MODEL, PUBLIC_MODEL, "qwen2.5:14b")
-DEFAULT_NUM_CTX = 32768
+DEFAULT_NUM_CTX = 16384
 NUM_CTX_CHOICES = (8192, 16384, 32768)
 KEEP_ALIVE = "30m"                  # keep the model in memory between the calls of one analysis
-READ_TIMEOUT = 1800.0               # seconds for one answer: cold load (~1 min) + ~4 tokens/s on a half-CPU model
+# One request is watched by three timers (seconds): the model load and the reading of the prompt emit nothing,
+# then the answer streams in; a silent pause in the middle of it means the model is stuck.
+FIRST_CHUNK_TIMEOUT = 900.0         # until the first piece of the answer: load the model + read the prompt
+STALL_TIMEOUT = 180.0               # silence between two pieces of the answer
+TOTAL_TIMEOUT = 1800.0              # the whole request
+WATCH_POLL = 0.2                    # how often the waiting thread looks at the timers and the cancel button
+TOKENS_EVERY = 1.0                  # on_tokens is called about once per second
+OLLAMA_PS_TIMEOUT = 3.0
 
 CHARS_PER_TOKEN = 2.5               # conservative for Russian text
 TRANSCRIPT_SHARE = 0.65             # part of the context one request fills: instructions + a block of transcript +
                                     # room for the answer (the rest is a safety margin: tokens are only estimated)
-MAX_BLOCK_SEC = 3600.0              # sanity limit only; the context decides the block size
+MAX_BLOCK_SEC = 480.0               # 8 minutes: short calls with visible progress, whatever the context is
 BLOCK_OVERLAP_MIN, BLOCK_OVERLAP_MAX = 60.0, 120.0
 MAX_MOMENTS_PER_BLOCK = 12
 TOKENS_PER_MOMENT = 130             # answer tokens one moment needs (numbers, category, reason, score, title)
@@ -356,17 +364,60 @@ def _cancelled() -> Exception:
         return _Cancelled()
 
 
-def _post(body: dict, cancel=None) -> httpx.Response:
-    """One request to Ollama. With `cancel` (a threading.Event) the request runs in a helper thread, so the
-    «Отменить» button works at once: the connection is closed (Ollama stops generating when the client
-    goes away) and Cancelled is raised without waiting for the answer."""
-    # connect fast (is Ollama there at all?), read slow: a cold load is ~1 min and the answer comes at ~4 tokens/s
-    client = httpx.Client(timeout=httpx.Timeout(READ_TIMEOUT, connect=5.0))
+def _minutes(seconds: float) -> str:
+    return f"{max(1, round(seconds / 60))}"
+
+
+def _post(body: dict, cancel=None, on_tokens: Callable[[int], None] | None = None) -> dict:
+    """One streaming request to Ollama (NDJSON lines). Returns {"status", "err_text", "stream_error", "response",
+    "final", "first_seconds"}: the text of the answer, and the last (`done: true`) line with the token counts.
+
+    The request always runs in a helper thread and this thread watches it: the «Отменить» button (the connection is
+    closed, Ollama stops generating, Cancelled is raised at once) and three timers: nothing at all for
+    FIRST_CHUNK_TIMEOUT (the model is not loading / the prompt does not fit the memory), silence for STALL_TIMEOUT
+    in the middle of the answer, TOTAL_TIMEOUT for everything. A timer raises AnalysisError and says which phase
+    stalled. `on_tokens(n)` gets the number of pieces received so far, about once per TOKENS_EVERY seconds."""
+    model = body.get("model")
+    # connect fast (is Ollama there at all?); the real limits are the timers below, this read timeout is a last resort
+    client = httpx.Client(timeout=httpx.Timeout(TOTAL_TIMEOUT + 60.0, connect=5.0))
+    st = {"status": None, "err_text": "", "stream_error": None, "parts": [], "final": None,
+          "lines": 0, "tokens": 0, "last": None, "first": None}
     box = {}
 
     def work():
         try:
-            box["r"] = client.post(OLLAMA_URL, json=body)
+            with client.stream("POST", OLLAMA_URL, json=body) as r:
+                st["status"] = r.status_code
+                if r.status_code >= 400:  # the status comes before the body: the 400 fallbacks need only this
+                    r.read()
+                    st["err_text"] = _error_text(r)
+                    return
+                for line in r.iter_lines():
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except ValueError:
+                        continue
+                    if not isinstance(obj, dict):
+                        continue
+                    now = time.monotonic()
+                    st["last"] = now
+                    if st["first"] is None:
+                        st["first"] = now
+                    st["lines"] += 1
+                    if obj.get("error"):
+                        st["stream_error"] = str(obj["error"])
+                        return
+                    piece = obj.get("response") or ""
+                    if piece or obj.get("thinking"):
+                        st["tokens"] += 1
+                    if piece:
+                        st["parts"].append(piece)
+                    if obj.get("done"):
+                        st["final"] = obj
+                        return
         except BaseException as e:
             box["e"] = e
 
@@ -376,29 +427,62 @@ def _post(body: dict, cancel=None) -> httpx.Response:
         except Exception:
             pass
 
-    if cancel is None:
-        work()
-    else:
-        th = threading.Thread(target=work, daemon=True)
-        th.start()
-        while th.is_alive():
-            th.join(0.2)
-            if th.is_alive() and cancel.is_set():
-                threading.Thread(target=close, daemon=True).start()  # never wait for a stuck socket
-                raise _cancelled()
-    close()
-    if "r" in box:
-        return box["r"]
+    def drop():
+        threading.Thread(target=close, daemon=True).start()  # never wait for a stuck socket
+
+    th = threading.Thread(target=work, daemon=True)
+    t0 = time.monotonic()
+    sent, last_cb = 0, 0.0
+    th.start()
     try:
-        raise box["e"]
-    except (httpx.ConnectError, httpx.ConnectTimeout):
-        raise AnalysisError(_MSG_NOT_RUNNING) from None
-    except httpx.TimeoutException:
-        raise AnalysisError(
-            f"Нейросеть «{body.get('model')}» не ответила за {READ_TIMEOUT / 60:.0f} минут. Скорее всего, ей не хватает "
-            "памяти: уменьши «Память нейросети (контекст)» в Настройках или выбери модель полегче.") from None
-    except httpx.HTTPError as e:
-        raise AnalysisError(f"Связь с Ollama оборвалась ({e}). Проверь, что Ollama работает, и запусти ещё раз.") from None
+        while True:
+            th.join(WATCH_POLL)
+            now = time.monotonic()
+            if on_tokens and st["tokens"] != sent and now - last_cb >= TOKENS_EVERY:
+                sent, last_cb = st["tokens"], now
+                on_tokens(sent)
+            if not th.is_alive():
+                break
+            if cancel is not None and cancel.is_set():
+                drop()
+                raise _cancelled()
+            hint = ("уменьши «Память нейросети (контекст)» в Настройках или выбери модель полегче.")
+            if st["lines"] == 0 and now - t0 > FIRST_CHUNK_TIMEOUT:
+                drop()
+                raise AnalysisError(
+                    f"Нейросеть «{model}» не начала отвечать за {_minutes(FIRST_CHUNK_TIMEOUT)} мин — скорее всего "
+                    f"не хватает видеопамяти (модель грузится или читает текст на процессоре): {hint}")
+            if st["lines"] and now - st["last"] > STALL_TIMEOUT:
+                drop()
+                raise AnalysisError(
+                    f"Нейросеть «{model}» замолчала посреди ответа: новых слов нет уже {_minutes(STALL_TIMEOUT)} мин. "
+                    f"Скорее всего, ей не хватает памяти: {hint}")
+            if now - t0 > TOTAL_TIMEOUT:
+                drop()
+                raise AnalysisError(
+                    f"Нейросеть «{model}» не закончила ответ за {_minutes(TOTAL_TIMEOUT)} мин. Скорее всего, она "
+                    f"слишком медленная для этой памяти: {hint}")
+        if on_tokens and st["tokens"] != sent:
+            on_tokens(st["tokens"])
+    finally:
+        if th.is_alive():
+            drop()
+        else:
+            close()
+    if "e" in box:
+        try:
+            raise box["e"]
+        except (httpx.ConnectError, httpx.ConnectTimeout):
+            raise AnalysisError(_MSG_NOT_RUNNING) from None
+        except httpx.TimeoutException:
+            raise AnalysisError(
+                f"Нейросеть «{model}» перестала отвечать (обрыв по таймауту). Скорее всего, ей не хватает памяти: "
+                "уменьши «Память нейросети (контекст)» в Настройках или выбери модель полегче.") from None
+        except httpx.HTTPError as e:
+            raise AnalysisError(f"Связь с Ollama оборвалась ({e}). Проверь, что Ollama работает, и запусти ещё раз.") from None
+    return {"status": st["status"], "err_text": st["err_text"], "stream_error": st["stream_error"],
+            "response": "".join(st["parts"]), "final": st["final"],
+            "first_seconds": round(st["first"] - t0, 1) if st["first"] else None}
 
 
 def _parse_json(text: str):
@@ -419,11 +503,11 @@ def _parse_json(text: str):
 
 
 def _ask(model: str, prompt: str, schema: dict, num_predict: int = 700, num_ctx: int = DEFAULT_NUM_CTX,
-         calls: list | None = None, cancel=None) -> dict:
+         calls: list | None = None, cancel=None, on_tokens: Callable[[int], None] | None = None) -> dict:
     """One Ollama call that returns parsed JSON. Raises AnalysisError (Russian text) when Ollama fails and
-    BadAnswer when the answer is not JSON twice in a row."""
+    BadAnswer when the answer is not JSON twice in a row. `on_tokens(n)` reports the answer as it streams in."""
     body = {
-        "model": model, "prompt": prompt, "stream": False,
+        "model": model, "prompt": prompt, "stream": True,
         "think": False,            # thinking tokens are slow and are not part of the JSON answer
         "format": schema,
         "keep_alive": KEEP_ALIVE,  # stay loaded between the parts of one episode
@@ -433,35 +517,35 @@ def _ask(model: str, prompt: str, schema: dict, num_predict: int = 700, num_ctx:
     problem = ""
     for attempt in range(2):
         t0 = time.time()
-        r = _post(body, cancel)
+        r = _post(body, cancel, on_tokens)
         for _ in range(2):  # older Ollama / other models: no `think`, no JSON-schema `format`
-            if r.status_code != 400:
+            if r["status"] != 400:
                 break
-            err = _error_text(r).lower()
+            err = r["err_text"].lower()
             if "think" in err and "think" in body:
                 del body["think"]
             elif body["format"] != "json" and not any(k in err for k in ("memory", "not found", "cuda")):
                 body["format"] = "json"
             else:
                 break
-            r = _post(body, cancel)
-        if r.status_code >= 400:
-            raise _ollama_error(r.status_code, _error_text(r), model, int(num_ctx))
-        try:
-            data = r.json()
-        except ValueError:
-            data = {}
-        data = data if isinstance(data, dict) else {}
-        if data.get("error"):
-            raise _ollama_error(r.status_code, str(data["error"]), model, int(num_ctx))
+            r = _post(body, cancel, on_tokens)
+        if r["status"] is not None and r["status"] >= 400:
+            raise _ollama_error(r["status"], r["err_text"], model, int(num_ctx))
+        if r["stream_error"]:
+            raise _ollama_error(500, r["stream_error"], model, int(num_ctx))
+        data = r["final"]
+        if data is None:
+            raise AnalysisError("Связь с Ollama оборвалась посреди ответа. Проверь, что Ollama работает "
+                                "(не закрылась ли она из-за нехватки памяти), и запусти ещё раз.")
         if calls is not None:
-            calls.append({"seconds": round(time.time() - t0, 1), "prompt_tokens": data.get("prompt_eval_count"),
+            calls.append({"seconds": round(time.time() - t0, 1), "first_chunk_seconds": r["first_seconds"],
+                          "prompt_tokens": data.get("prompt_eval_count"),
                           "answer_tokens": data.get("eval_count"), "done_reason": data.get("done_reason"),
                           "num_predict": body["options"]["num_predict"]})
         used = data.get("prompt_eval_count") or 0
         if used and used + body["options"]["num_predict"] >= int(num_ctx):
             print(f"Внимание: запрос занял {used} токенов из {num_ctx}, текст мог не поместиться в память нейросети.")
-        res = _parse_json(str(data.get("response") or ""))
+        res = _parse_json(r["response"])
         if isinstance(res, dict):
             return res
         if data.get("done_reason") == "length":
@@ -472,6 +556,34 @@ def _ask(model: str, prompt: str, schema: dict, num_predict: int = 700, num_ctx:
         print(f"Нейросеть ответила неправильно ({problem}), попытка {attempt + 1} из 2.")
     raise BadAnswer(f"Нейросеть «{model}» дважды ответила не в формате JSON ({problem}). "
                     "Попробуй ещё раз или выбери другую модель.")
+
+
+def ollama_memory(model: str) -> Optional[dict]:
+    """How much of the loaded model sits on the video card (GET /api/ps; None on any error or if the model is not
+    listed): {"size_gb", "vram_gb", "gpu_percent"}."""
+    try:
+        r = httpx.get(OLLAMA_BASE + OLLAMA_PS_PATH, timeout=OLLAMA_PS_TIMEOUT)
+        r.raise_for_status()
+        want = model.removesuffix(":latest")
+        for m in r.json().get("models", []):
+            if want in (str(m.get("name", "")).removesuffix(":latest"), str(m.get("model", "")).removesuffix(":latest")):
+                size, vram = float(m["size"]), float(m.get("size_vram") or 0)
+                if size <= 0:
+                    return None
+                return {"size_gb": round(size / 1024 ** 3, 1), "vram_gb": round(vram / 1024 ** 3, 1),
+                        "gpu_percent": int(round(100 * min(vram, size) / size))}
+    except Exception:
+        pass
+    return None
+
+
+def memory_note(mem: dict) -> str:
+    """The log line about the model's place in memory (and what to do if part of it is on the processor)."""
+    text = f"Нейросеть в памяти: {mem['size_gb']:.1f} ГБ, на видеокарте {mem['gpu_percent']}%"
+    if mem["gpu_percent"] < 100:
+        text += (" — часть на процессоре, будет медленнее. Попробуй уменьшить «Память нейросети (контекст)» "
+                 "в Настройках или выбрать модель полегче.")
+    return text
 
 
 def unload_model(model: str, timeout: float = 60.0) -> bool:
@@ -615,12 +727,13 @@ def _rank_prompt(cands: List[dict], lines: List[dict], num_ctx: int = DEFAULT_NU
 
 def plan_blocks(lines: List[dict], num_ctx: int, cats: List[str] | None = None,
                 min_len: float = 25, max_len: float = 60) -> List[List[dict]]:
-    """Overlapping pieces of the episode, as long as the context allows.
+    """Overlapping pieces of the episode: at most MAX_BLOCK_SEC (8 minutes) and at most what the context allows.
 
     One request (instructions + block + room for the answer) fills about TRANSCRIPT_SHARE (65%) of the
-    window; the rest is a safety margin, because the token count is only an estimate. Bigger num_ctx -> longer blocks -> fewer
-    slow calls and more of the episode seen at once (at 32k usually all of it). Neighbours overlap, so a
-    moment on a border is whole in one of them."""
+    window; the rest is a safety margin, because the token count is only an estimate. Only a small num_ctx
+    (8k) makes blocks shorter than the 8-minute cap; a big one just leaves memory unused. Short calls show
+    their progress and one bad answer costs one block. Neighbours overlap, so a moment on a border is whole
+    in one of them."""
     cats = cats or DEFAULT_CATEGORIES
     if not lines:
         return []
@@ -804,10 +917,15 @@ def _cut_points(video_path: str, lines: List[dict], l0: int, l1: int) -> tuple[f
 
 # ---------------------------------------------------------------- main entry
 
+def _tokens_text(n: int) -> str:
+    word = "токенов" if 11 <= n % 100 <= 14 else {1: "токен", 2: "токена", 3: "токена", 4: "токена"}.get(n % 10, "токенов")
+    return f"{n} {word}"
+
+
 def _eta_text(durations: List[float], calls_left: float) -> str:
     """«осталось около N мин», from how long the previous model calls really took."""
     if not durations:
-        return "загружаю нейросеть, первая часть самая долгая"
+        return "первая часть самая долгая: нейросеть ещё грузится"
     left = sum(durations) / len(durations) * calls_left
     return f"осталось около {max(1, int(round(left / 60)))} мин" if left >= 45 else "осталось меньше минуты"
 
@@ -912,18 +1030,34 @@ def _analyze(lines, blocks, model_name, cats, min_len, max_len, max_clips, num_c
           f"примерно по {(blocks[0][-1]['end'] - blocks[0][0]['start']) / 60:.0f} мин.")
     schema = _block_schema(cats)
     cands, calls, durations, failed, last_error = [], [], [], 0, None
+    memory = None
     for b, blk in enumerate(blocks):
         check_cancel()
         span = blk[-1]["end"] - blk[0]["start"]
         quota = _block_quota(span)
-        note = f"часть {b + 1} из {total} · {_eta_text(durations, total - b + 0.5)}"
+        eta = _eta_text(durations, total - b + 0.5)
+        note = f"часть {b + 1} из {total} · ИИ читает текст… · {eta}"
         status(note)
+        expected = max(60, _block_predict(quota) * 0.6)  # a typical answer, to move the bar inside the slice
+        top = {"p": 0.05 + 0.8 * b / total}
+
+        def on_tokens(n, b=b, eta=eta, expected=expected, top=top):
+            status(f"часть {b + 1} из {total} · ИИ пишет ответ: {_tokens_text(n)}"
+                   + (f" · {eta}" if durations else ""))
+            top["p"] = max(top["p"], 0.05 + 0.8 * (b + min(0.95, n / expected)) / total)
+            progress(top["p"])
+
         print(f"ИИ читает: {note} ({_fmt_t(blk[0]['start'])}–{_fmt_t(blk[-1]['end'])})")
         t0 = time.time()
         state["asked"] = True
         try:
             res = _ask(model_name, _block_prompt(blk, cats, min_len, max_len, quota), schema,
-                       num_predict=_block_predict(quota), num_ctx=num_ctx, calls=calls, cancel=cancel)
+                       num_predict=_block_predict(quota), num_ctx=num_ctx, calls=calls, cancel=cancel,
+                       on_tokens=on_tokens)
+            if memory is None:
+                memory = ollama_memory(model_name) or {}
+                if memory:
+                    print(memory_note(memory))
         except BadAnswer as e:
             failed += 1
             last_error = e
@@ -1006,7 +1140,7 @@ def _analyze(lines, blocks, model_name, cats, min_len, max_len, max_clips, num_c
                 json.dump({
                     "model": model_name, "num_ctx": num_ctx, "categories": cats, "min_len": min_len, "max_len": max_len,
                     "blocks": [[round(blk[0]["start"], 1), round(blk[-1]["end"], 1)] for blk in blocks],
-                    "calls": calls, "failed_blocks": failed,
+                    "calls": calls, "failed_blocks": failed, "memory": memory or None,
                     "song_lines": [[round(ln["start"], 1), ln["text"]] for ln in lines if ln["music"]],
                     "candidates": [{**{k: v for k, v in c.items() if k not in ("l0", "l1", "key")},
                                     "key_line": lines[c["key"]]["text"],

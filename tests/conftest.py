@@ -4,6 +4,7 @@
 2. Shared tools of the analyzer tests. Nothing here (or in the tests) talks to a real Ollama, Whisper
    or FFmpeg: every network / process call of analyzer.py is blocked unless a test replaces it with a fake.
 """
+import contextlib
 import copy
 import importlib.util
 import json
@@ -42,18 +43,25 @@ for _name in ("webview", "cv2"):
 
 import analyzer  # noqa: E402
 
+# the real httpx entry points, before the autouse fixture below blocks them (only tests with a local stub use these)
+import time  # noqa: E402
+
+REAL_HTTPX = types.SimpleNamespace(Client=httpx.Client, get=httpx.get, post=httpx.post, sleep=time.sleep)
+
 assert os.path.dirname(os.path.abspath(analyzer.__file__)) == ROOT, "tests must import analyzer.py of this checkout"
 
 
 class FakeClient:
-    """httpx.Client of analyzer._post: sends through analyzer.httpx.post, which is blocked or faked."""
+    """httpx.Client of analyzer._post: streams through analyzer.httpx.post, which is blocked or faked. The fake
+    answer is a whole httpx.Response (one NDJSON line or an error), which also supports iter_lines()."""
 
     def __init__(self, timeout=None, **kw):
         self.timeout = timeout
         self.closed = False
 
-    def post(self, url, json=None, **kw):
-        return analyzer.httpx.post(url, json=json, timeout=self.timeout)
+    @contextlib.contextmanager
+    def stream(self, method, url, json=None, **kw):
+        yield analyzer.httpx.post(url, json=json, timeout=self.timeout)
 
     def close(self):
         self.closed = True
@@ -128,6 +136,7 @@ class FakeOllama:
         self.moments = moments or (lambda ids, n: [])   # (line ids of the block, block number) -> moments
         self.ranking = ranking                          # (number of candidates) -> list of ids
         self.posts, self.gets, self.queue = [], [], []
+        self.ps_size, self.ps_vram = 10 * 1024 ** 3, 10 * 1024 ** 3   # what /api/ps says about the loaded model
         monkeypatch.setattr(analyzer.httpx, "post", self.post)
         monkeypatch.setattr(analyzer.httpx, "get", self.get)
 
@@ -146,6 +155,9 @@ class FakeOllama:
 
     def get(self, url, **kw):
         self.gets.append(url)
+        if url.endswith("/api/ps"):
+            return response(200, {"models": [{"name": m, "size": self.ps_size, "size_vram": self.ps_vram}
+                                             for m in self.models]}, url=url, method="GET")
         return response(200, {"models": [{"name": m} for m in self.models]}, url=url, method="GET")
 
     def post(self, url, json=None, **kw):
